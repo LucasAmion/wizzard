@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Live LAN discovery orchestration (`wizzard-core::discovery`) with automatic
+  multi-subnet IPv4 broadcast target detection, `getSystemConfig` model and
+  capability enrichment, and saved-MAC tagging; plus the `src-tauri` `AppState`,
+  command surface, graceful exit shutdown hook, and typed `src/lib/ipc.ts`
+  frontend wrapper.
 - `wizzard-core` foundational modules: HSV/RGB colour composition and wire
   mapping (`colour`), versioned `schema_version = 1` configuration types with a
   5 Hz default tick rate (`config`), `ColourSource` / `BrightnessSource` traits

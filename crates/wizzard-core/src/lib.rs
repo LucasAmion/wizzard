@@ -13,6 +13,9 @@ pub mod source;
 #[cfg(feature = "engine")]
 pub mod engine;
 
+#[cfg(feature = "net")]
+pub mod discovery;
+
 /// Crate version string matching `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

@@ -1,0 +1,135 @@
+import { Channel, invoke } from "@tauri-apps/api/core";
+
+export interface Hsv {
+  h: number;
+  s: number;
+  v: number;
+}
+
+export interface Rgb {
+  r: number;
+  g: number;
+  b: number;
+}
+
+export type ColourModeKind = "constant";
+
+export interface ConstantColourConfig {
+  colour: Hsv;
+}
+
+export interface ColourConfig {
+  mode: ColourModeKind;
+  constant: ConstantColourConfig;
+}
+
+export type BrightnessModeKind = "constant";
+
+export interface ConstantBrightnessConfig {
+  value: number;
+}
+
+export interface BrightnessConfig {
+  mode: BrightnessModeKind;
+  constant: ConstantBrightnessConfig;
+}
+
+export interface BulbConfig {
+  id: string;
+  name: string;
+  mac: string;
+  ip: string;
+  model?: string;
+  firmware?: string;
+  enabled: boolean;
+  colour: ColourConfig;
+  brightness: BrightnessConfig;
+}
+
+export type Theme = "dark";
+export type OnQuitBehaviour = "keep_last_colour";
+
+export interface Settings {
+  theme: Theme;
+  tick_rate_hz: number;
+  on_quit: OnQuitBehaviour;
+}
+
+export interface AppConfig {
+  schema_version: number;
+  bulbs: BulbConfig[];
+  favourite_colours: string[];
+  settings: Settings;
+}
+
+export interface DiscoveredBulb {
+  mac: string;
+  ip: string;
+  port: number;
+  model?: string;
+  firmware?: string;
+  bulb_class?: string;
+  supports_colour: boolean;
+  supports_kelvin: boolean;
+  already_saved: boolean;
+}
+
+export interface ConnectBulbRequest {
+  name: string;
+  mac: string;
+  ip: string;
+  port?: number;
+  model?: string;
+  firmware?: string;
+}
+
+export function getAppState(): Promise<AppConfig> {
+  return invoke<AppConfig>("get_app_state");
+}
+
+export function startDiscovery(
+  onBulb: (bulb: DiscoveredBulb) => void,
+): Promise<void> {
+  const onEvent = new Channel<DiscoveredBulb>();
+  onEvent.onmessage = onBulb;
+  return invoke<void>("start_discovery", { onEvent });
+}
+
+export function stopDiscovery(): Promise<void> {
+  return invoke<void>("stop_discovery");
+}
+
+export function connectBulb(
+  request: ConnectBulbRequest,
+): Promise<BulbConfig> {
+  return invoke<BulbConfig>("connect_bulb", { request });
+}
+
+export function renameBulb(id: string, name: string): Promise<BulbConfig> {
+  return invoke<BulbConfig>("rename_bulb", { id, name });
+}
+
+export function forgetBulb(id: string): Promise<void> {
+  return invoke<void>("forget_bulb", { id });
+}
+
+export function setBulbEnabled(
+  id: string,
+  enabled: boolean,
+): Promise<BulbConfig> {
+  return invoke<BulbConfig>("set_bulb_enabled", { id, enabled });
+}
+
+export function setConstantColour(
+  id: string,
+  colour: Hsv,
+): Promise<BulbConfig> {
+  return invoke<BulbConfig>("set_constant_colour", { id, colour });
+}
+
+export function setConstantBrightness(
+  id: string,
+  value: number,
+): Promise<BulbConfig> {
+  return invoke<BulbConfig>("set_constant_brightness", { id, value });
+}
