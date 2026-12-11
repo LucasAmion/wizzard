@@ -411,6 +411,21 @@ mod net_runner {
     }
 
     impl BulbRunner {
+        /// Opens a UDP socket to `addr` and spawns a background engine loop for
+        /// that bulb.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`wizlight::Error::Io`] if the local UDP socket cannot be bound.
+        pub async fn connect(
+            addr: std::net::SocketAddr,
+            config: BulbConfig,
+            tick_rate_hz: u16,
+        ) -> Result<Self, wizlight::Error> {
+            let bulb = Bulb::connect_to(addr).await?;
+            Ok(Self::spawn(&bulb, config, tick_rate_hz))
+        }
+
         /// Spawns a background engine loop for `bulb` configured from `config`.
         ///
         /// # Panics
