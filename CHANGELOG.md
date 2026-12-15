@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Two-column bulb configuration panel with constant HSV colour controls
+  (swatch, `react-colorful` HSV popover, numeric H/S/V and hex inputs) and
+  constant brightness controls (`0–1` slider + numeric input) driving live
+  bulbs with latest-value coalesced IPC updates.
 - Dark/purple desktop UI shell: sidebar with saved bulbs and `[+ Add bulb]`
   action, empty state, auto-selection of the first saved bulb, bulb header
   (inline rename, power toggle, confirmed forget), and live LAN Discovery panel

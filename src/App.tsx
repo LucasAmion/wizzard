@@ -1,17 +1,27 @@
+import { BulbConfigPanel } from "@/features/devices/BulbConfigPanel";
 import { BulbHeader } from "@/features/devices/BulbHeader";
 import { EmptyState } from "@/features/devices/EmptyState";
 import { Sidebar } from "@/features/devices/Sidebar";
 import { DiscoveryPanel } from "@/features/discovery/DiscoveryPanel";
+import { clamp, normaliseHsv } from "@/lib/colour";
 import {
-    connectBulb,
-    forgetBulb,
-    getAppState,
-    renameBulb,
-    setBulbEnabled,
-    type BulbConfig,
-    type ConnectBulbRequest,
+  connectBulb,
+  forgetBulb,
+  getAppState,
+  renameBulb,
+  setBulbEnabled,
+  setConstantBrightness,
+  setConstantColour,
+  type BulbConfig,
+  type ConnectBulbRequest,
+  type Hsv,
 } from "@/lib/ipc";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+
+interface CoalescedSlot<T> {
+  inFlight: boolean;
+  pending: T | null;
+}
 
 export default function App() {
   const [bulbs, setBulbs] = useState<BulbConfig[]>([]);
@@ -20,6 +30,11 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const colourSlotsRef = useRef<Map<string, CoalescedSlot<Hsv>>>(new Map());
+  const brightnessSlotsRef = useRef<Map<string, CoalescedSlot<number>>>(
+    new Map(),
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -50,6 +65,37 @@ export default function App() {
     setBulbs((prev) =>
       prev.map((bulb) => (bulb.id === updated.id ? updated : bulb)),
     );
+  }
+
+  function flushCoalesced<T>(
+    map: Map<string, CoalescedSlot<T>>,
+    id: string,
+    nextValue: T,
+    send: (value: T) => Promise<BulbConfig>,
+  ) {
+    let slot = map.get(id);
+    if (!slot) {
+      slot = { inFlight: false, pending: null };
+      map.set(id, slot);
+    }
+    slot.pending = nextValue;
+    if (slot.inFlight) return;
+
+    const drain = async (activeSlot: CoalescedSlot<T>) => {
+      activeSlot.inFlight = true;
+      try {
+        while (activeSlot.pending !== null) {
+          const current = activeSlot.pending;
+          activeSlot.pending = null;
+          await send(current);
+        }
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        activeSlot.inFlight = false;
+      }
+    };
+    void drain(slot);
   }
 
   async function handleConnectBulb(
@@ -92,6 +138,8 @@ export default function App() {
     setError(null);
     try {
       await forgetBulb(id);
+      colourSlotsRef.current.delete(id);
+      brightnessSlotsRef.current.delete(id);
       setBulbs((prev) => {
         const remaining = prev.filter((b) => b.id !== id);
         if (selectedBulbId === id) {
@@ -104,6 +152,48 @@ export default function App() {
     } finally {
       setBusy(false);
     }
+  }
+
+  function handleChangeColour(id: string, colour: Hsv) {
+    const normalised = normaliseHsv(colour);
+    setError(null);
+    setBulbs((prev) =>
+      prev.map((bulb) =>
+        bulb.id === id
+          ? {
+              ...bulb,
+              colour: {
+                ...bulb.colour,
+                constant: { colour: normalised },
+              },
+            }
+          : bulb,
+      ),
+    );
+    flushCoalesced(colourSlotsRef.current, id, normalised, (c) =>
+      setConstantColour(id, c),
+    );
+  }
+
+  function handleChangeBrightness(id: string, value: number) {
+    const clamped = clamp(value, 0, 1);
+    setError(null);
+    setBulbs((prev) =>
+      prev.map((bulb) =>
+        bulb.id === id
+          ? {
+              ...bulb,
+              brightness: {
+                ...bulb.brightness,
+                constant: { value: clamped },
+              },
+            }
+          : bulb,
+      ),
+    );
+    flushCoalesced(brightnessSlotsRef.current, id, clamped, (v) =>
+      setConstantBrightness(id, v),
+    );
   }
 
   return (
@@ -156,10 +246,16 @@ export default function App() {
                 onForget={() => handleForget(selectedBulb.id)}
               />
 
-              <div className="mt-6 rounded-xl border border-dashed border-border-strong bg-surface/40 px-5 py-8 text-center text-sm text-muted-foreground">
-                Bulb connected — colour and brightness controls will appear
-                here.
-              </div>
+              <BulbConfigPanel
+                key={`config-${selectedBulb.id}`}
+                bulb={selectedBulb}
+                onChangeColour={(colour) =>
+                  handleChangeColour(selectedBulb.id, colour)
+                }
+                onChangeBrightness={(value) =>
+                  handleChangeBrightness(selectedBulb.id, value)
+                }
+              />
             </div>
           </div>
         ) : (
