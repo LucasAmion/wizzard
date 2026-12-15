@@ -3,13 +3,13 @@ import { EmptyState } from "@/features/devices/EmptyState";
 import { Sidebar } from "@/features/devices/Sidebar";
 import { DiscoveryPanel } from "@/features/discovery/DiscoveryPanel";
 import {
-  connectBulb,
-  forgetBulb,
-  getAppState,
-  renameBulb,
-  setBulbEnabled,
-  type BulbConfig,
-  type ConnectBulbRequest,
+    connectBulb,
+    forgetBulb,
+    getAppState,
+    renameBulb,
+    setBulbEnabled,
+    type BulbConfig,
+    type ConnectBulbRequest,
 } from "@/lib/ipc";
 import { useEffect, useState } from "react";
 
@@ -132,9 +132,6 @@ export default function App() {
               setSelectedBulbId(id);
               setDiscoveryOpen(false);
             }}
-            onClose={
-              bulbs.length > 0 ? () => setDiscoveryOpen(false) : undefined
-            }
           />
         ) : selectedBulb ? (
           <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 p-6">

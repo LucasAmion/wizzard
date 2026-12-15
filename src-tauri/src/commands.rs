@@ -2,9 +2,8 @@ use tauri::State;
 use tauri::ipc::Channel;
 use wizzard_core::colour::Hsv;
 use wizzard_core::config::{AppConfig, BulbConfig};
-use wizzard_core::discovery::DiscoveredBulb;
 
-use crate::state::{AppState, ConnectBulbRequest};
+use crate::state::{AppState, ConnectBulbRequest, DiscoveryEvent};
 
 #[tauri::command]
 pub async fn get_app_state(state: State<'_, AppState>) -> Result<AppConfig, String> {
@@ -14,14 +13,18 @@ pub async fn get_app_state(state: State<'_, AppState>) -> Result<AppConfig, Stri
 #[tauri::command]
 pub async fn start_discovery(
     state: State<'_, AppState>,
-    on_event: Channel<DiscoveredBulb>,
-) -> Result<(), String> {
-    state.start_discovery(on_event).await
+    on_event: Channel<DiscoveryEvent>,
+    duration_ms: Option<u64>,
+) -> Result<u64, String> {
+    state.start_discovery(on_event, duration_ms).await
 }
 
 #[tauri::command]
-pub async fn stop_discovery(state: State<'_, AppState>) -> Result<(), String> {
-    state.stop_discovery().await;
+pub async fn stop_discovery(
+    state: State<'_, AppState>,
+    scan_id: Option<u64>,
+) -> Result<(), String> {
+    state.stop_discovery(scan_id).await;
     Ok(())
 }
 

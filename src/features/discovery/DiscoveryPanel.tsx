@@ -1,45 +1,69 @@
-import { useEffect, useMemo, useState } from "react";
-import {
-  ArrowRight,
-  CheckCircle2,
-  Loader2,
-  Radar,
-  RefreshCw,
-  Wifi,
-  X,
-} from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { formatMac } from "@/lib/colour";
 import {
-  startDiscovery,
-  stopDiscovery,
-  type BulbConfig,
-  type ConnectBulbRequest,
-  type DiscoveredBulb,
+    startDiscovery,
+    stopDiscovery,
+    type BulbConfig,
+    type ConnectBulbRequest,
+    type DiscoveredBulb,
+    type DiscoveryEvent,
 } from "@/lib/ipc";
+import {
+    ArrowRight,
+    CheckCircle2,
+    Loader2,
+    Radar,
+    RefreshCw,
+    Wifi,
+} from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+
+const SCAN_DURATION_MS = 8_000;
 
 interface DiscoveryPanelProps {
   savedBulbs: BulbConfig[];
   onConnect: (request: ConnectBulbRequest) => Promise<BulbConfig>;
   onSelectBulb: (id: string) => void;
-  onClose?: () => void;
+}
+
+function nextDefaultBulbName(
+  savedBulbs: BulbConfig[],
+  assignedNames: Record<string, string>,
+): string {
+  const used = new Set<string>();
+  for (const bulb of savedBulbs) {
+    used.add(bulb.name.trim().toLowerCase());
+  }
+  for (const name of Object.values(assignedNames)) {
+    used.add(name.trim().toLowerCase());
+  }
+
+  let n = 1;
+  while (used.has(`bulb ${n}`)) {
+    n += 1;
+  }
+  return `Bulb ${n}`;
 }
 
 export function DiscoveryPanel({
   savedBulbs,
   onConnect,
   onSelectBulb,
-  onClose,
 }: DiscoveryPanelProps) {
   const [discovered, setDiscovered] = useState<DiscoveredBulb[]>([]);
   const [namesByMac, setNamesByMac] = useState<Record<string, string>>({});
   const [connectingMac, setConnectingMac] = useState<string | null>(null);
   const [scanRun, setScanRun] = useState(0);
   const [scanning, setScanning] = useState(true);
-  const [slowHintVisible, setSlowHintVisible] = useState(false);
+  const [hasCompletedScan, setHasCompletedScan] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const savedBulbsRef = useRef(savedBulbs);
+  useEffect(() => {
+    savedBulbsRef.current = savedBulbs;
+  }, [savedBulbs]);
 
   const savedByMac = useMemo(() => {
     const map = new Map<string, BulbConfig>();
@@ -51,15 +75,17 @@ export function DiscoveryPanel({
 
   useEffect(() => {
     let cancelled = false;
+    let activeScanId: number | null = null;
 
-    const hintTimer = window.setTimeout(() => {
-      if (!cancelled) {
-        setSlowHintVisible(true);
-      }
-    }, 5_000);
-
-    startDiscovery((bulb) => {
+    function handleEvent(event: DiscoveryEvent) {
       if (cancelled) return;
+      if (event.kind === "finished") {
+        setScanning(false);
+        setHasCompletedScan(true);
+        return;
+      }
+
+      const { bulb } = event;
       setDiscovered((prev) => {
         const idx = prev.findIndex((item) => item.mac === bulb.mac);
         if (idx === -1) return [...prev, bulb];
@@ -67,33 +93,54 @@ export function DiscoveryPanel({
         next[idx] = bulb;
         return next;
       });
-    }).catch((err: unknown) => {
-      if (cancelled) return;
-      setScanning(false);
-      setError(err instanceof Error ? err.message : String(err));
-    });
+      const alreadySaved =
+        bulb.already_saved ||
+        savedBulbsRef.current.some(
+          (saved) => saved.mac.toLowerCase() === bulb.mac.toLowerCase(),
+        );
+      if (!alreadySaved) {
+        setNamesByMac((prev) => {
+          if (prev[bulb.mac] !== undefined) return prev;
+          return {
+            ...prev,
+            [bulb.mac]: nextDefaultBulbName(savedBulbsRef.current, prev),
+          };
+        });
+      }
+    }
+
+    startDiscovery(handleEvent, SCAN_DURATION_MS)
+      .then((scanId) => {
+        if (cancelled) {
+          void stopDiscovery(scanId);
+          return;
+        }
+        activeScanId = scanId;
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setScanning(false);
+        setError(err instanceof Error ? err.message : String(err));
+      });
 
     return () => {
       cancelled = true;
-      window.clearTimeout(hintTimer);
-      void stopDiscovery();
+      if (activeScanId !== null) {
+        void stopDiscovery(activeScanId);
+      }
     };
   }, [scanRun]);
-
-  function defaultNameForRow(index: number): string {
-    return `Bulb ${savedBulbs.length + index + 1}`;
-  }
 
   function handleRescan() {
     setDiscovered([]);
     setError(null);
-    setSlowHintVisible(false);
+    setHasCompletedScan(false);
     setScanning(true);
     setScanRun((n) => n + 1);
   }
 
-  async function handleConnect(bulb: DiscoveredBulb, rowIndex: number) {
-    const name = (namesByMac[bulb.mac] ?? defaultNameForRow(rowIndex)).trim();
+  async function handleConnect(bulb: DiscoveredBulb) {
+    const name = (namesByMac[bulb.mac] ?? "").trim();
     if (!name) return;
 
     setConnectingMac(bulb.mac);
@@ -122,36 +169,32 @@ export function DiscoveryPanel({
             <h2 className="text-2xl font-semibold tracking-tight text-foreground">
               Discover Bulbs
             </h2>
-            {scanning && (
+            {scanning ? (
               <Badge variant="default" className="gap-1.5">
                 <Loader2 className="h-3 w-3 animate-spin" />
                 Scanning LAN
               </Badge>
-            )}
+            ) : hasCompletedScan ? (
+              <Badge variant="secondary">Scan complete</Badge>
+            ) : null}
           </div>
           <p className="mt-1.5 text-sm text-muted-foreground">
-            Broadcasting on your local subnet for Philips WiZ bulbs. Bulbs
-            appear live as they answer — give a scan around 5 seconds to hear
-            every device.
+            Scans your local subnet for 8 seconds and lists Philips WiZ bulbs as
+            they reply. Use Rescan to run another pass.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          <Button variant="secondary" size="sm" onClick={handleRescan}>
-            <RefreshCw className="h-3.5 w-3.5" />
-            Rescan
-          </Button>
-          {onClose && (
-            <Button
-              variant="ghost"
-              size="icon"
-              aria-label="Close discovery"
-              onClick={onClose}
-            >
-              <X className="h-4 w-4" />
-            </Button>
-          )}
-        </div>
+        <Button
+          variant="secondary"
+          size="sm"
+          disabled={scanning}
+          onClick={handleRescan}
+        >
+          <RefreshCw
+            className={scanning ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"}
+          />
+          {scanning ? "Scanning…" : "Rescan"}
+        </Button>
       </div>
 
       {error && (
@@ -172,24 +215,21 @@ export function DiscoveryPanel({
               />
             </div>
             <p className="text-sm font-medium text-foreground">
-              {scanning
-                ? "Listening for WiZ bulbs…"
-                : "Discovery is not running"}
+              {scanning ? "Listening for WiZ bulbs…" : "No WiZ bulbs found"}
             </p>
             <p className="mt-1.5 max-w-md text-xs leading-relaxed text-muted-foreground">
-              {slowHintVisible
-                ? "Nothing has answered yet. Make sure your bulbs are powered on at the wall switch and on the same local network, then try Rescan."
-                : "Devices will show up here automatically as soon as they reply."}
+              {scanning
+                ? "Devices will appear here automatically as soon as they reply."
+                : "Make sure your bulbs are powered on at the wall switch and on the same local network, then click Rescan."}
             </p>
           </div>
         ) : (
           <ul className="flex flex-col gap-3">
-            {discovered.map((bulb, index) => {
+            {discovered.map((bulb) => {
               const saved = savedByMac.get(bulb.mac.toLowerCase());
               const isSaved = Boolean(saved) || bulb.already_saved;
               const isConnecting = connectingMac === bulb.mac;
-              const inputValue =
-                namesByMac[bulb.mac] ?? defaultNameForRow(index);
+              const inputValue = namesByMac[bulb.mac] ?? "";
 
               return (
                 <li
@@ -252,7 +292,7 @@ export function DiscoveryPanel({
                       className="flex items-center gap-2"
                       onSubmit={(e) => {
                         e.preventDefault();
-                        void handleConnect(bulb, index);
+                        void handleConnect(bulb);
                       }}
                     >
                       <Input
