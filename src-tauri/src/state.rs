@@ -1,18 +1,27 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use wizzard_core::colour::Hsv;
 use wizzard_core::config::{AppConfig, BulbConfig, ConstantBrightnessConfig};
 use wizzard_core::discovery::{DiscoveredBulb, DiscoveryOptions, DiscoverySession, normalise_mac};
 use wizzard_core::engine::BulbRunner;
 
 const DEFAULT_WIZ_PORT: u16 = 38899;
+const DEFAULT_DISCOVERY_DURATION: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DiscoveryEvent {
+    Found { bulb: DiscoveredBulb },
+    Finished,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct ConnectBulbRequest {
@@ -28,6 +37,7 @@ pub struct ConnectBulbRequest {
 }
 
 struct DiscoveryHandle {
+    scan_id: u64,
     cancel_tx: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
 }
@@ -45,6 +55,7 @@ struct InnerState {
     config: AppConfig,
     runners: HashMap<String, BulbRunner>,
     discovery: Option<DiscoveryHandle>,
+    discovery_generation: u64,
     next_id: u64,
 }
 
@@ -54,6 +65,7 @@ impl InnerState {
             config: AppConfig::default(),
             runners: HashMap::new(),
             discovery: None,
+            discovery_generation: 0,
             next_id: 1,
         }
     }
@@ -98,10 +110,16 @@ impl AppState {
         self.inner.lock().await.config.clone()
     }
 
-    pub async fn start_discovery(&self, on_event: Channel<DiscoveredBulb>) -> Result<(), String> {
-        let (prev, saved_macs) = {
+    pub async fn start_discovery(
+        &self,
+        on_event: Channel<DiscoveryEvent>,
+        duration_ms: Option<u64>,
+    ) -> Result<u64, String> {
+        let (scan_id, prev, saved_macs) = {
             let mut guard = self.inner.lock().await;
-            (guard.discovery.take(), guard.saved_macs())
+            guard.discovery_generation = guard.discovery_generation.saturating_add(1);
+            let scan_id = guard.discovery_generation;
+            (scan_id, guard.discovery.take(), guard.saved_macs())
         };
         if let Some(handle) = prev {
             handle.stop().await;
@@ -114,36 +132,93 @@ impl AppState {
         .await
         .map_err(|err| err.to_string())?;
 
+        // A newer start_discovery or stop_discovery superseded us while the
+        // UDP socket was being set up; drop the session cleanly without
+        // clobbering the newer scan.
+        {
+            let guard = self.inner.lock().await;
+            if guard.discovery_generation != scan_id {
+                return Ok(scan_id);
+            }
+        }
+
+        let duration = duration_ms
+            .filter(|&ms| ms > 0)
+            .map_or(DEFAULT_DISCOVERY_DURATION, Duration::from_millis);
+        let deadline = Instant::now() + duration;
+
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        let inner = Arc::clone(&self.inner);
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = &mut cancel_rx => break,
+                    _ = tokio::time::sleep_until(deadline) => break,
                     item = session.recv() => {
                         let Some(bulb) = item else {
                             break;
                         };
-                        if on_event.send(bulb).is_err() {
+                        if on_event.send(DiscoveryEvent::Found { bulb }).is_err() {
                             break;
                         }
                     }
                 }
             }
+            drop(session);
+            let _ = on_event.send(DiscoveryEvent::Finished);
+            let mut guard = inner.lock().await;
+            if guard
+                .discovery
+                .as_ref()
+                .is_some_and(|h| h.scan_id == scan_id)
+            {
+                guard.discovery = None;
+            }
         });
 
         let mut guard = self.inner.lock().await;
-        if let Some(older) = guard.discovery.replace(DiscoveryHandle {
+        if guard.discovery_generation != scan_id {
+            drop(guard);
+            let _ = cancel_tx.send(());
+            let _ = task.await;
+            return Ok(scan_id);
+        }
+        let older = guard.discovery.replace(DiscoveryHandle {
+            scan_id,
             cancel_tx: Some(cancel_tx),
             task,
-        }) {
-            drop(guard);
+        });
+        drop(guard);
+        if let Some(older) = older {
             older.stop().await;
         }
-        Ok(())
+        Ok(scan_id)
     }
 
-    pub async fn stop_discovery(&self) {
-        let handle = self.inner.lock().await.discovery.take();
+    pub async fn stop_discovery(&self, scan_id: Option<u64>) {
+        let handle = {
+            let mut guard = self.inner.lock().await;
+            match scan_id {
+                None => {
+                    guard.discovery_generation = guard.discovery_generation.saturating_add(1);
+                    guard.discovery.take()
+                }
+                Some(target_id) => {
+                    if guard.discovery_generation == target_id {
+                        guard.discovery_generation = guard.discovery_generation.saturating_add(1);
+                    }
+                    if guard
+                        .discovery
+                        .as_ref()
+                        .is_some_and(|h| h.scan_id == target_id)
+                    {
+                        guard.discovery.take()
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
         if let Some(handle) = handle {
             handle.stop().await;
         }
@@ -286,6 +361,7 @@ impl AppState {
     pub async fn shutdown_all(&self) {
         let (discovery, runners) = {
             let mut guard = self.inner.lock().await;
+            guard.discovery_generation = guard.discovery_generation.saturating_add(1);
             let discovery = guard.discovery.take();
             let runners: Vec<BulbRunner> = guard.runners.drain().map(|(_, r)| r).collect();
             (discovery, runners)

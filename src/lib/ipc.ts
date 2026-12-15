@@ -74,6 +74,10 @@ export interface DiscoveredBulb {
   already_saved: boolean;
 }
 
+export type DiscoveryEvent =
+  | { kind: "found"; bulb: DiscoveredBulb }
+  | { kind: "finished" };
+
 export interface ConnectBulbRequest {
   name: string;
   mac: string;
@@ -88,15 +92,19 @@ export function getAppState(): Promise<AppConfig> {
 }
 
 export function startDiscovery(
-  onBulb: (bulb: DiscoveredBulb) => void,
-): Promise<void> {
-  const onEvent = new Channel<DiscoveredBulb>();
-  onEvent.onmessage = onBulb;
-  return invoke<void>("start_discovery", { onEvent });
+  onEventCallback: (event: DiscoveryEvent) => void,
+  durationMs?: number,
+): Promise<number> {
+  const onEvent = new Channel<DiscoveryEvent>();
+  onEvent.onmessage = onEventCallback;
+  return invoke<number>("start_discovery", {
+    onEvent,
+    durationMs: durationMs ?? null,
+  });
 }
 
-export function stopDiscovery(): Promise<void> {
-  return invoke<void>("stop_discovery");
+export function stopDiscovery(scanId?: number): Promise<void> {
+  return invoke<void>("stop_discovery", { scanId: scanId ?? null });
 }
 
 export function connectBulb(

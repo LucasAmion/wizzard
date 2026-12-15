@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Dark/purple desktop UI shell: sidebar with saved bulbs and `[+ Add bulb]`
+  action, empty state, auto-selection of the first saved bulb, bulb header
+  (inline rename, power toggle, confirmed forget), and live LAN Discovery panel
+  with streaming arrivals, `Bulb N` naming, connect, and already-saved markers.
 - Live LAN discovery orchestration (`wizzard-core::discovery`) with automatic
   multi-subnet IPv4 broadcast target detection, `getSystemConfig` model and
   capability enrichment, and saved-MAC tagging; plus the `src-tauri` `AppState`,
