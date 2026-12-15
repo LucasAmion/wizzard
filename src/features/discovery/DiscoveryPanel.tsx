@@ -3,20 +3,21 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { formatMac } from "@/lib/colour";
 import {
-    startDiscovery,
-    stopDiscovery,
-    type BulbConfig,
-    type ConnectBulbRequest,
-    type DiscoveredBulb,
-    type DiscoveryEvent,
+  startDiscovery,
+  stopDiscovery,
+  type BulbConfig,
+  type ConnectBulbRequest,
+  type DiscoveredBulb,
+  type DiscoveryEvent,
 } from "@/lib/ipc";
 import {
-    ArrowRight,
-    CheckCircle2,
-    Loader2,
-    Radar,
-    RefreshCw,
-    Wifi,
+  ArrowRight,
+  CheckCircle2,
+  Loader2,
+  Radar,
+  RefreshCw,
+  Square,
+  Wifi,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
@@ -65,6 +66,9 @@ export function DiscoveryPanel({
     savedBulbsRef.current = savedBulbs;
   }, [savedBulbs]);
 
+  const activeScanIdRef = useRef<number | null>(null);
+  const stopRequestedRef = useRef(false);
+
   const savedByMac = useMemo(() => {
     const map = new Map<string, BulbConfig>();
     for (const bulb of savedBulbs) {
@@ -75,11 +79,13 @@ export function DiscoveryPanel({
 
   useEffect(() => {
     let cancelled = false;
-    let activeScanId: number | null = null;
+    stopRequestedRef.current = false;
+    activeScanIdRef.current = null;
 
     function handleEvent(event: DiscoveryEvent) {
-      if (cancelled) return;
+      if (cancelled || stopRequestedRef.current) return;
       if (event.kind === "finished") {
+        activeScanIdRef.current = null;
         setScanning(false);
         setHasCompletedScan(true);
         return;
@@ -111,28 +117,42 @@ export function DiscoveryPanel({
 
     startDiscovery(handleEvent, SCAN_DURATION_MS)
       .then((scanId) => {
-        if (cancelled) {
+        if (cancelled || stopRequestedRef.current) {
           void stopDiscovery(scanId);
           return;
         }
-        activeScanId = scanId;
+        activeScanIdRef.current = scanId;
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (cancelled || stopRequestedRef.current) return;
         setScanning(false);
         setError(err instanceof Error ? err.message : String(err));
       });
 
     return () => {
       cancelled = true;
-      if (activeScanId !== null) {
-        void stopDiscovery(activeScanId);
+      const scanId = activeScanIdRef.current;
+      activeScanIdRef.current = null;
+      if (scanId !== null) {
+        void stopDiscovery(scanId);
       }
     };
   }, [scanRun]);
 
+  function handleStop() {
+    stopRequestedRef.current = true;
+    setScanning(false);
+    setHasCompletedScan(true);
+    const scanId = activeScanIdRef.current;
+    activeScanIdRef.current = null;
+    if (scanId !== null) {
+      void stopDiscovery(scanId);
+    }
+  }
+
   function handleRescan() {
     setDiscovered([]);
+    setNamesByMac({});
     setError(null);
     setHasCompletedScan(false);
     setScanning(true);
@@ -184,17 +204,17 @@ export function DiscoveryPanel({
           </p>
         </div>
 
-        <Button
-          variant="secondary"
-          size="sm"
-          disabled={scanning}
-          onClick={handleRescan}
-        >
-          <RefreshCw
-            className={scanning ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"}
-          />
-          {scanning ? "Scanning…" : "Rescan"}
-        </Button>
+        {scanning ? (
+          <Button variant="secondary" size="sm" onClick={handleStop}>
+            <Square className="h-3.5 w-3.5 fill-current" />
+            Stop
+          </Button>
+        ) : (
+          <Button variant="secondary" size="sm" onClick={handleRescan}>
+            <RefreshCw className="h-3.5 w-3.5" />
+            Rescan
+          </Button>
+        )}
       </div>
 
       {error && (
