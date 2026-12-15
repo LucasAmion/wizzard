@@ -14,7 +14,7 @@ use wizzard_core::discovery::{DiscoveredBulb, DiscoveryOptions, DiscoverySession
 use wizzard_core::engine::BulbRunner;
 
 const DEFAULT_WIZ_PORT: u16 = 38899;
-const DEFAULT_DISCOVERY_DURATION: Duration = Duration::from_secs(8);
+const DEFAULT_DISCOVERY_DURATION: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

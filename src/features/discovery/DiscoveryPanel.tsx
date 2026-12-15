@@ -21,7 +21,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-const SCAN_DURATION_MS = 8_000;
+const SCAN_DURATION_MS = 5_000;
 
 interface DiscoveryPanelProps {
   savedBulbs: BulbConfig[];
@@ -58,7 +58,6 @@ export function DiscoveryPanel({
   const [connectingMac, setConnectingMac] = useState<string | null>(null);
   const [scanRun, setScanRun] = useState(0);
   const [scanning, setScanning] = useState(true);
-  const [hasCompletedScan, setHasCompletedScan] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const savedBulbsRef = useRef(savedBulbs);
@@ -87,7 +86,6 @@ export function DiscoveryPanel({
       if (event.kind === "finished") {
         activeScanIdRef.current = null;
         setScanning(false);
-        setHasCompletedScan(true);
         return;
       }
 
@@ -142,7 +140,6 @@ export function DiscoveryPanel({
   function handleStop() {
     stopRequestedRef.current = true;
     setScanning(false);
-    setHasCompletedScan(true);
     const scanId = activeScanIdRef.current;
     activeScanIdRef.current = null;
     if (scanId !== null) {
@@ -154,7 +151,6 @@ export function DiscoveryPanel({
     setDiscovered([]);
     setNamesByMac({});
     setError(null);
-    setHasCompletedScan(false);
     setScanning(true);
     setScanRun((n) => n + 1);
   }
@@ -189,32 +185,45 @@ export function DiscoveryPanel({
             <h2 className="text-2xl font-semibold tracking-tight text-foreground">
               Discover Bulbs
             </h2>
-            {scanning ? (
+            {scanning && (
               <Badge variant="default" className="gap-1.5">
                 <Loader2 className="h-3 w-3 animate-spin" />
                 Scanning LAN
               </Badge>
-            ) : hasCompletedScan ? (
-              <Badge variant="secondary">Scan complete</Badge>
-            ) : null}
+            )}
           </div>
           <p className="mt-1.5 text-sm text-muted-foreground">
-            Scans your local subnet for 8 seconds and lists Philips WiZ bulbs as
+            Scans your local subnet for 5 seconds and lists Philips WiZ bulbs as
             they reply. Use Rescan to run another pass.
           </p>
         </div>
 
-        {scanning ? (
-          <Button variant="secondary" size="sm" onClick={handleStop}>
-            <Square className="h-3.5 w-3.5 fill-current" />
+        <div className="flex items-center gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={scanning}
+            onClick={handleRescan}
+            className="w-28"
+          >
+            <RefreshCw
+              className={scanning ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"}
+            />
+            {scanning ? "Scanning…" : "Rescan"}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={handleStop}
+            disabled={!scanning}
+            aria-hidden={!scanning}
+            tabIndex={scanning ? 0 : -1}
+            className={scanning ? undefined : "invisible pointer-events-none"}
+          >
+            <Square className="h-3 w-3 fill-current" />
             Stop
           </Button>
-        ) : (
-          <Button variant="secondary" size="sm" onClick={handleRescan}>
-            <RefreshCw className="h-3.5 w-3.5" />
-            Rescan
-          </Button>
-        )}
+        </div>
       </div>
 
       {error && (
