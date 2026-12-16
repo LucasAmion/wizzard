@@ -23,10 +23,9 @@ colour = ["dep:palette"]
 # Render loop and source traits (wasm32-safe via pluggable clock and sink).
 engine = ["colour"]
 # LAN bulb transport and discovery via wizlight (native only, not wasm32).
-net = ["dep:if-addrs", "dep:tokio", "dep:wizlight"]
+net = ["dep:tokio", "dep:wizlight"]
 
 [dependencies]
-if-addrs = { workspace = true, optional = true }
 palette = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -35,4 +34,5 @@ tokio = { workspace = true, optional = true, features = ["macros", "rt", "sync",
 wizlight = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+wizlight = { workspace = true, features = ["test-util"] }

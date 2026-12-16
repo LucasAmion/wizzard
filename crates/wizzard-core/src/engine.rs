@@ -742,46 +742,52 @@ mod tests {
 
     #[cfg(feature = "net")]
     #[tokio::test]
-    async fn bulb_runner_streams_to_udp_socket_and_flushes_on_shutdown() {
-        use tokio::net::UdpSocket;
+    async fn bulb_runner_streams_to_mock_bulb_and_flushes_on_shutdown() {
+        use wizlight::mock::MockBulb;
 
-        let mock_bulb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = mock_bulb.local_addr().unwrap();
+        let mock = MockBulb::start().await;
+        let bulb = wizlight::Bulb::connect_to(mock.addr()).await.unwrap();
 
-        let bulb = wizlight::Bulb::connect_to(addr).await.unwrap();
-        let mut cfg = BulbConfig::new("b1", "Test Bulb", "9877d5230f0a", "127.0.0.1");
+        let mut cfg = BulbConfig::new("b1", "Test Bulb", mock.mac(), "127.0.0.1");
         cfg.colour.constant.colour = Hsv::new(0.0, 1.0, 1.0);
         cfg.brightness.constant = ConstantBrightnessConfig::new(0.6);
 
         let runner = BulbRunner::spawn(&bulb, cfg, 50);
 
-        let mut buf = [0u8; 512];
-        let (len, _) = tokio::time::timeout(Duration::from_secs(2), mock_bulb.recv_from(&mut buf))
-            .await
-            .expect("timed out waiting for initial setPilot")
-            .unwrap();
-        let payload: serde_json::Value = serde_json::from_slice(&buf[..len]).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while mock.requests().is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert_eq!(
-            payload,
-            serde_json::json!({
+            mock.last_request(),
+            Some(serde_json::json!({
                 "method": "setPilot",
                 "params": { "r": 255, "g": 0, "b": 0, "dimming": 60 }
-            })
+            }))
         );
+        let pilot = mock.pilot();
+        assert_eq!(pilot["r"], 255);
+        assert_eq!(pilot["g"], 0);
+        assert_eq!(pilot["b"], 0);
+        assert_eq!(pilot["dimming"], 60);
 
         runner.set_constant_colour(Hsv::new(240.0, 1.0, 1.0));
-        let (len, _) = tokio::time::timeout(Duration::from_secs(2), mock_bulb.recv_from(&mut buf))
-            .await
-            .expect("timed out waiting for updated setPilot")
-            .unwrap();
-        let payload: serde_json::Value = serde_json::from_slice(&buf[..len]).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while mock.requests().len() < 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert_eq!(
-            payload,
-            serde_json::json!({
+            mock.last_request(),
+            Some(serde_json::json!({
                 "method": "setPilot",
                 "params": { "r": 0, "g": 0, "b": 255, "dimming": 60 }
-            })
+            }))
         );
+        let pilot = mock.pilot();
+        assert_eq!(pilot["r"], 0);
+        assert_eq!(pilot["g"], 0);
+        assert_eq!(pilot["b"], 255);
+        assert_eq!(pilot["dimming"], 60);
 
         let counters = runner.shutdown().await;
         assert!(counters.sent >= 2);

@@ -4475,11 +4475,12 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wizlight"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4530c4d886e687cd174c5213fef9fe4db3132172223970033722fd0a3b86e10a"
+checksum = "98fb4e6378f2aab657ba947f9407b50675838872b3bd8b83975da4114171100c"
 dependencies = [
  "futures-core",
+ "if-addrs",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -4502,7 +4503,6 @@ dependencies = [
 name = "wizzard-core"
 version = "0.1.0-alpha.1"
 dependencies = [
- "if-addrs",
  "palette",
  "serde",
  "serde_json",
