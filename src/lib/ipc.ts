@@ -1,4 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export interface Hsv {
   h: number;
@@ -87,6 +88,16 @@ export interface ConnectBulbRequest {
   firmware?: string;
 }
 
+export interface ResolvedBulb {
+  id: string;
+  mac: string;
+  previous_ip: string;
+  current_ip: string;
+  port: number;
+  model?: string;
+  firmware?: string;
+}
+
 export function getAppState(): Promise<AppConfig> {
   return invoke<AppConfig>("get_app_state");
 }
@@ -140,4 +151,24 @@ export function setConstantBrightness(
   value: number,
 ): Promise<BulbConfig> {
   return invoke<BulbConfig>("set_constant_brightness", { id, value });
+}
+
+export function addFavouriteColour(hex: string): Promise<string[]> {
+  return invoke<string[]>("add_favourite_colour", { hex });
+}
+
+export function removeFavouriteColour(hex: string): Promise<string[]> {
+  return invoke<string[]>("remove_favourite_colour", { hex });
+}
+
+export function updateSettings(settings: Settings): Promise<Settings> {
+  return invoke<Settings>("update_settings", { settings });
+}
+
+export function onBulbsResolved(
+  callback: (resolved: ResolvedBulb[]) => void,
+): Promise<UnlistenFn> {
+  return listen<ResolvedBulb[]>("bulbs-resolved", (event) => {
+    callback(event.payload);
+  });
 }

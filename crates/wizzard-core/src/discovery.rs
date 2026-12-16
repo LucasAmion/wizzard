@@ -22,6 +22,13 @@ use wizlight::{
 /// bulbs on weaker Wi-Fi links still report their model and firmware.
 const DISCOVERY_CONFIG_TIMEOUT: Duration = Duration::from_millis(1_500);
 
+/// Default time budget for a startup MAC-to-IP re-resolution sweep.
+pub const DEFAULT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Default delay between repeated `registration` broadcasts during MAC
+/// re-resolution.
+pub const DEFAULT_RESOLVE_INTERVAL: Duration = Duration::from_millis(500);
+
 /// Errors returned when starting a LAN discovery scan.
 #[derive(Debug, Error)]
 pub enum DiscoveryError {
@@ -216,6 +223,226 @@ impl DiscoverySession {
         None
     }
 }
+
+/// Configuration for a bounded MAC-based IP re-resolution sweep.
+#[derive(Clone, Debug)]
+pub struct ResolveOptions {
+    /// Explicit broadcast or unicast targets. When empty, viable local IPv4
+    /// subnet broadcasts are auto-detected via [`detect_broadcast_targets`].
+    pub targets: Vec<SocketAddr>,
+    /// Maximum time to wait for saved bulbs to respond (default [`DEFAULT_RESOLVE_TIMEOUT`]).
+    pub timeout: Duration,
+    /// Delay between repeated `registration` broadcasts (default [`DEFAULT_RESOLVE_INTERVAL`]).
+    pub interval: Duration,
+    /// Whether to query `getSystemConfig` for model/firmware updates (default
+    /// `false` so startup IP resolution finishes as soon as `registration`
+    /// replies arrive).
+    pub system_config: bool,
+    /// Retry policy for optional `getSystemConfig` follow-up requests.
+    pub retry_policy: RetryPolicy,
+}
+
+impl Default for ResolveOptions {
+    fn default() -> Self {
+        Self {
+            targets: Vec::new(),
+            timeout: DEFAULT_RESOLVE_TIMEOUT,
+            interval: DEFAULT_RESOLVE_INTERVAL,
+            system_config: false,
+            retry_policy: RetryPolicy {
+                attempt_timeout: DISCOVERY_CONFIG_TIMEOUT,
+                ..RetryPolicy::default()
+            },
+        }
+    }
+}
+
+/// Runs a bounded LAN discovery sweep and returns the latest [`DiscoveredBulb`]
+/// seen for each MAC address present in `target_macs`.
+///
+/// Stops early as soon as every valid MAC in `target_macs` has responded, or
+/// when `options.timeout` elapses. Returns an empty map immediately without
+/// opening a socket if `target_macs` contains no valid MAC addresses.
+///
+/// # Errors
+///
+/// Returns [`DiscoveryError`] if the underlying UDP broadcast session fails to
+/// start.
+pub async fn resolve_mac_addresses(
+    target_macs: &HashSet<String>,
+    options: ResolveOptions,
+) -> Result<HashMap<String, DiscoveredBulb>, DiscoveryError> {
+    let wanted: HashSet<String> = target_macs
+        .iter()
+        .filter_map(|mac| normalise_mac(mac))
+        .collect();
+    if wanted.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut session = DiscoverySession::start(DiscoveryOptions {
+        targets: options.targets,
+        interval: options.interval,
+        system_config: options.system_config,
+        retry_policy: options.retry_policy,
+        saved_macs: wanted.clone(),
+    })
+    .await?;
+
+    let deadline = tokio::time::Instant::now() + options.timeout;
+    let mut found = HashMap::with_capacity(wanted.len());
+
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep_until(deadline) => break,
+            item = session.recv() => {
+                let Some(bulb) = item else {
+                    break;
+                };
+                if wanted.contains(&bulb.mac) {
+                    found.insert(bulb.mac.clone(), bulb);
+                    if found.len() == wanted.len() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(found)
+}
+
+#[cfg(feature = "colour")]
+mod saved_resolution {
+    use std::collections::{HashMap, HashSet};
+    use std::net::{IpAddr, SocketAddr};
+
+    use serde::{Deserialize, Serialize};
+
+    use super::{DiscoveryError, ResolveOptions, normalise_mac, resolve_mac_addresses};
+    use crate::config::BulbConfig;
+
+    /// Outcome of matching a saved [`BulbConfig`] against a live LAN discovery sweep.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ResolvedBulb {
+        /// Stable application ID of the saved bulb.
+        pub id: String,
+        /// Normalised hardware MAC address (12 lowercase hex digits).
+        pub mac: String,
+        /// IP address previously stored in the saved configuration.
+        pub previous_ip: String,
+        /// Current IP address observed on the network.
+        pub current_ip: String,
+        /// UDP port the bulb replied from (normally `38899`).
+        pub port: u16,
+        /// Updated `moduleName`, if queried and reported during resolution.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub model: Option<String>,
+        /// Updated firmware version, if queried and reported during resolution.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub firmware: Option<String>,
+    }
+
+    impl ResolvedBulb {
+        /// Returns `true` if the bulb's network IP differs from its saved IP.
+        #[must_use]
+        pub fn ip_changed(&self) -> bool {
+            self.previous_ip != self.current_ip
+        }
+
+        /// Parses `current_ip` and combines it with `port` into a [`SocketAddr`].
+        #[must_use]
+        pub fn socket_addr(&self) -> Option<SocketAddr> {
+            self.current_ip
+                .parse::<IpAddr>()
+                .ok()
+                .map(|ip| SocketAddr::new(ip, self.port))
+        }
+    }
+
+    /// Runs a bounded discovery sweep to resolve the current IP addresses of
+    /// saved `bulbs` by matching on their normalised MAC addresses.
+    ///
+    /// Stops early once every saved bulb has replied, or when `options.timeout`
+    /// elapses. Saved bulbs that do not respond (for example, powered off) are
+    /// omitted from the returned list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiscoveryError`] if the discovery broadcast socket cannot be
+    /// started.
+    pub async fn resolve_saved_bulbs(
+        bulbs: &[BulbConfig],
+        options: ResolveOptions,
+    ) -> Result<Vec<ResolvedBulb>, DiscoveryError> {
+        let target_macs: HashSet<String> = bulbs
+            .iter()
+            .filter_map(|bulb| normalise_mac(&bulb.mac))
+            .collect();
+        if target_macs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let found = resolve_mac_addresses(&target_macs, options).await?;
+        let mut resolved = Vec::new();
+        for bulb in bulbs {
+            let Some(mac) = normalise_mac(&bulb.mac) else {
+                continue;
+            };
+            if let Some(hit) = found.get(&mac) {
+                resolved.push(ResolvedBulb {
+                    id: bulb.id.clone(),
+                    mac,
+                    previous_ip: bulb.ip.clone(),
+                    current_ip: hit.ip.clone(),
+                    port: hit.port,
+                    model: hit.model.clone(),
+                    firmware: hit.firmware.clone(),
+                });
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// Applies resolved network addresses (and any newly discovered model or
+    /// firmware metadata) onto `bulbs` in place, returning the subset of
+    /// entries whose IP address changed.
+    #[must_use]
+    pub fn apply_resolved_ips(
+        bulbs: &mut [BulbConfig],
+        resolved: &[ResolvedBulb],
+    ) -> Vec<ResolvedBulb> {
+        let by_id: HashMap<&str, &ResolvedBulb> = resolved
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry))
+            .collect();
+        let mut changed = Vec::new();
+
+        for bulb in bulbs {
+            let Some(entry) = by_id.get(bulb.id.as_str()).copied() else {
+                continue;
+            };
+            if let Some(model) = entry.model.as_ref() {
+                bulb.model = Some(model.clone());
+            }
+            if let Some(firmware) = entry.firmware.as_ref() {
+                bulb.firmware = Some(firmware.clone());
+            }
+            if bulb.ip != entry.current_ip {
+                let previous_ip = std::mem::replace(&mut bulb.ip, entry.current_ip.clone());
+                changed.push(ResolvedBulb {
+                    previous_ip,
+                    ..entry.clone()
+                });
+            }
+        }
+
+        changed
+    }
+}
+
+#[cfg(feature = "colour")]
+pub use saved_resolution::{ResolvedBulb, apply_resolved_ips, resolve_saved_bulbs};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct InterfaceAddress {
@@ -435,5 +662,172 @@ mod tests {
 
         drop(session);
         server.abort();
+    }
+
+    #[cfg(feature = "colour")]
+    async fn spawn_mock_registration_bulb(
+        mac: &'static str,
+    ) -> (
+        SocketAddr,
+        tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let mock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = mock.local_addr().unwrap();
+        let (pilot_tx, pilot_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let handle = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok(Ok((len, peer))) =
+                tokio::time::timeout(Duration::from_secs(5), mock.recv_from(&mut buf)).await
+            {
+                let Ok(req) = serde_json::from_slice::<serde_json::Value>(&buf[..len]) else {
+                    continue;
+                };
+                let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                match method {
+                    "registration" => {
+                        let reply = json!({
+                            "method": "registration",
+                            "env": "pro",
+                            "result": { "mac": mac, "success": true }
+                        });
+                        let bytes = serde_json::to_vec(&reply).unwrap();
+                        let _ = mock.send_to(&bytes, peer).await;
+                    }
+                    "setPilot" => {
+                        let _ = pilot_tx.send(req);
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        (addr, pilot_rx, handle)
+    }
+
+    #[cfg(feature = "colour")]
+    #[tokio::test]
+    async fn resolve_saved_bulbs_heals_stale_ips_and_preserves_offline_bulbs() {
+        use crate::config::BulbConfig;
+
+        let (mock1_addr, mut pilot1_rx, mock1_task) =
+            spawn_mock_registration_bulb("9877d5230f0a").await;
+        let (mock2_addr, _pilot2_rx, mock2_task) =
+            spawn_mock_registration_bulb("9877d523a4da").await;
+        let (unsaved_addr, _unsaved_rx, unsaved_task) =
+            spawn_mock_registration_bulb("112233445566").await;
+
+        let mut bulbs = vec![
+            // Stale IP + colon-formatted uppercase MAC to verify normalisation.
+            BulbConfig::new("b1", "Lamp 1", "98:77:D5:23:0F:0A", "192.168.0.5"),
+            // Already up-to-date IP.
+            BulbConfig::new("b2", "Lamp 2", "9877d523a4da", "127.0.0.1"),
+            // Offline bulb that never answers discovery.
+            BulbConfig::new("b3", "Offline", "aabbccddeeff", "192.168.0.9"),
+        ];
+
+        let resolved = resolve_saved_bulbs(
+            &bulbs,
+            ResolveOptions {
+                targets: vec![mock1_addr, mock2_addr, unsaved_addr],
+                timeout: Duration::from_millis(350),
+                interval: Duration::from_millis(80),
+                system_config: false,
+                retry_policy: RetryPolicy::default(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].id, "b1");
+        assert_eq!(resolved[0].mac, "9877d5230f0a");
+        assert_eq!(resolved[0].previous_ip, "192.168.0.5");
+        assert_eq!(resolved[0].current_ip, "127.0.0.1");
+        assert_eq!(resolved[0].port, mock1_addr.port());
+        assert!(resolved[0].ip_changed());
+
+        assert_eq!(resolved[1].id, "b2");
+        assert_eq!(resolved[1].mac, "9877d523a4da");
+        assert_eq!(resolved[1].current_ip, "127.0.0.1");
+        assert!(!resolved[1].ip_changed());
+
+        let changed = apply_resolved_ips(&mut bulbs, &resolved);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].id, "b1");
+        assert_eq!(changed[0].previous_ip, "192.168.0.5");
+        assert_eq!(changed[0].current_ip, "127.0.0.1");
+
+        assert_eq!(bulbs[0].ip, "127.0.0.1");
+        assert_eq!(bulbs[1].ip, "127.0.0.1");
+        assert_eq!(bulbs[2].ip, "192.168.0.9");
+
+        // Verify a BulbRunner reconnected to the healed address drives the mock bulb.
+        #[cfg(feature = "engine")]
+        {
+            use crate::engine::BulbRunner;
+            let addr = changed[0].socket_addr().unwrap();
+            let runner = BulbRunner::connect(addr, bulbs[0].clone(), 5)
+                .await
+                .unwrap();
+            let pilot = tokio::time::timeout(Duration::from_secs(2), pilot1_rx.recv())
+                .await
+                .expect("timed out waiting for setPilot on healed bulb")
+                .expect("pilot channel closed");
+            assert_eq!(pilot["method"], json!("setPilot"));
+            runner.shutdown().await;
+        }
+        #[cfg(not(feature = "engine"))]
+        let _ = &mut pilot1_rx;
+
+        mock1_task.abort();
+        mock2_task.abort();
+        unsaved_task.abort();
+    }
+
+    #[cfg(feature = "colour")]
+    #[tokio::test]
+    async fn resolve_saved_bulbs_stops_early_when_all_saved_bulbs_answer() {
+        use crate::config::BulbConfig;
+
+        let (mock_addr, _pilot_rx, mock_task) = spawn_mock_registration_bulb("9877d5230f0a").await;
+        let bulbs = vec![BulbConfig::new(
+            "b1",
+            "Lamp 1",
+            "9877d5230f0a",
+            "192.168.0.5",
+        )];
+
+        let started = tokio::time::Instant::now();
+        let resolved = resolve_saved_bulbs(
+            &bulbs,
+            ResolveOptions {
+                targets: vec![mock_addr],
+                timeout: Duration::from_secs(10),
+                interval: Duration::from_millis(100),
+                system_config: false,
+                retry_policy: RetryPolicy::default(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resolved.len(), 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "expected early exit once all bulbs answered, took {:?}",
+            started.elapsed()
+        );
+        mock_task.abort();
+    }
+
+    #[cfg(feature = "colour")]
+    #[tokio::test]
+    async fn resolve_saved_bulbs_handles_empty_input_immediately() {
+        let resolved = resolve_saved_bulbs(&[], ResolveOptions::default())
+            .await
+            .unwrap();
+        assert!(resolved.is_empty());
     }
 }

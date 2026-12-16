@@ -1,7 +1,7 @@
-use tauri::State;
 use tauri::ipc::Channel;
+use tauri::{AppHandle, State};
 use wizzard_core::colour::Hsv;
-use wizzard_core::config::{AppConfig, BulbConfig};
+use wizzard_core::config::{AppConfig, BulbConfig, Settings};
 
 use crate::state::{AppState, ConnectBulbRequest, DiscoveryEvent};
 
@@ -12,11 +12,14 @@ pub async fn get_app_state(state: State<'_, AppState>) -> Result<AppConfig, Stri
 
 #[tauri::command]
 pub async fn start_discovery(
+    app_handle: AppHandle,
     state: State<'_, AppState>,
     on_event: Channel<DiscoveryEvent>,
     duration_ms: Option<u64>,
 ) -> Result<u64, String> {
-    state.start_discovery(on_event, duration_ms).await
+    state
+        .start_discovery(app_handle, on_event, duration_ms)
+        .await
 }
 
 #[tauri::command]
@@ -75,4 +78,28 @@ pub async fn set_constant_brightness(
     value: f32,
 ) -> Result<BulbConfig, String> {
     state.set_constant_brightness(&id, value).await
+}
+
+#[tauri::command]
+pub async fn add_favourite_colour(
+    state: State<'_, AppState>,
+    hex: String,
+) -> Result<Vec<String>, String> {
+    state.add_favourite_colour(&hex).await
+}
+
+#[tauri::command]
+pub async fn remove_favourite_colour(
+    state: State<'_, AppState>,
+    hex: String,
+) -> Result<Vec<String>, String> {
+    state.remove_favourite_colour(&hex).await
+}
+
+#[tauri::command]
+pub async fn update_settings(
+    state: State<'_, AppState>,
+    settings: Settings,
+) -> Result<Settings, String> {
+    state.update_settings(settings).await
 }

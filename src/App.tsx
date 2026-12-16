@@ -5,9 +5,12 @@ import { Sidebar } from "@/features/devices/Sidebar";
 import { DiscoveryPanel } from "@/features/discovery/DiscoveryPanel";
 import { clamp, normaliseHsv } from "@/lib/colour";
 import {
+  addFavouriteColour,
   connectBulb,
   forgetBulb,
   getAppState,
+  onBulbsResolved,
+  removeFavouriteColour,
   renameBulb,
   setBulbEnabled,
   setConstantBrightness,
@@ -25,6 +28,7 @@ interface CoalescedSlot<T> {
 
 export default function App() {
   const [bulbs, setBulbs] = useState<BulbConfig[]>([]);
+  const [favouriteColours, setFavouriteColours] = useState<string[]>([]);
   const [selectedBulbId, setSelectedBulbId] = useState<string | null>(null);
   const [discoveryOpen, setDiscoveryOpen] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -38,10 +42,13 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
+    let unlistenResolved: (() => void) | null = null;
+
     getAppState()
       .then((state) => {
         if (cancelled) return;
         setBulbs(state.bulbs);
+        setFavouriteColours(state.favourite_colours);
         if (state.bulbs.length > 0) {
           setSelectedBulbId(state.bulbs[0].id);
         }
@@ -53,8 +60,33 @@ export default function App() {
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
+
+    void onBulbsResolved((resolved) => {
+      if (cancelled || resolved.length === 0) return;
+      const byId = new Map(resolved.map((entry) => [entry.id, entry]));
+      setBulbs((prev) =>
+        prev.map((bulb) => {
+          const hit = byId.get(bulb.id);
+          if (!hit) return bulb;
+          return {
+            ...bulb,
+            ip: hit.current_ip,
+            model: hit.model ?? bulb.model,
+            firmware: hit.firmware ?? bulb.firmware,
+          };
+        }),
+      );
+    }).then((unlisten) => {
+      if (cancelled) {
+        unlisten();
+      } else {
+        unlistenResolved = unlisten;
+      }
+    });
+
     return () => {
       cancelled = true;
+      unlistenResolved?.();
     };
   }, []);
 
@@ -196,6 +228,26 @@ export default function App() {
     );
   }
 
+  async function handleAddFavourite(hex: string) {
+    setError(null);
+    try {
+      const updated = await addFavouriteColour(hex);
+      setFavouriteColours(updated);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleRemoveFavourite(hex: string) {
+    setError(null);
+    try {
+      const updated = await removeFavouriteColour(hex);
+      setFavouriteColours(updated);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
       <Sidebar
@@ -249,12 +301,15 @@ export default function App() {
               <BulbConfigPanel
                 key={`config-${selectedBulb.id}`}
                 bulb={selectedBulb}
+                favouriteColours={favouriteColours}
                 onChangeColour={(colour) =>
                   handleChangeColour(selectedBulb.id, colour)
                 }
                 onChangeBrightness={(value) =>
                   handleChangeBrightness(selectedBulb.id, value)
                 }
+                onAddFavourite={(hex) => void handleAddFavourite(hex)}
+                onRemoveFavourite={(hex) => void handleRemoveFavourite(hex)}
               />
             </div>
           </div>

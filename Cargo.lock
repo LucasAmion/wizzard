@@ -4502,6 +4502,7 @@ dependencies = [
 name = "wizzard-core"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "dirs",
  "if-addrs",
  "palette",
  "serde",
