@@ -4,17 +4,15 @@
 //! broadcast target detection, follow-up `getSystemConfig` enrichment, hardware
 //! capability derivation via [`wizlight::ModuleName`], and saved-MAC tagging.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::time::Duration;
 
-use if_addrs::IfAddr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use wizlight::{
     BROADCAST, DEFAULT_INTERVAL, Discovered, Discovery, DiscoveryStream, Features, Heads,
-    ModuleName, PORT, RetryPolicy, SystemConfig,
+    ModuleName, RetryPolicy, SystemConfig, local_broadcast_targets,
 };
 
 /// Default per-attempt timeout for follow-up `getSystemConfig` requests during
@@ -181,18 +179,16 @@ impl DiscoverySession {
     /// Returns [`DiscoveryError`] if the UDP broadcast socket cannot be bound
     /// or the initial broadcast cannot be sent.
     pub async fn start(options: DiscoveryOptions) -> Result<Self, DiscoveryError> {
-        let targets = if options.targets.is_empty() {
-            detect_broadcast_targets()
-        } else {
-            options.targets
-        };
-
         let mut discovery = Discovery::new()
             .interval(options.interval)
             .system_config(options.system_config)
             .policy(options.retry_policy);
-        for target in targets {
-            discovery = discovery.target(target);
+        if options.targets.is_empty() {
+            discovery = discovery.with_local_broadcasts();
+        } else {
+            for target in options.targets {
+                discovery = discovery.target(target);
+            }
         }
 
         let stream = discovery.stream().await?;
@@ -444,199 +440,36 @@ mod saved_resolution {
 #[cfg(feature = "colour")]
 pub use saved_resolution::{ResolvedBulb, apply_resolved_ips, resolve_saved_bulbs};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct InterfaceAddress {
-    ip: Ipv4Addr,
-    netmask: Ipv4Addr,
-    up: bool,
-    point_to_point: bool,
-}
-
-fn local_ipv4_interfaces() -> io::Result<Vec<InterfaceAddress>> {
-    if_addrs::get_if_addrs().map(|interfaces| {
-        interfaces
-            .into_iter()
-            .filter_map(|interface| {
-                let up = interface.is_oper_up();
-                let point_to_point = interface.is_p2p();
-                match interface.addr {
-                    IfAddr::V4(addr) => Some(InterfaceAddress {
-                        ip: addr.ip,
-                        netmask: addr.netmask,
-                        up,
-                        point_to_point,
-                    }),
-                    IfAddr::V6(_) => None,
-                }
-            })
-            .collect()
-    })
-}
-
-fn broadcast_targets_from_interfaces(interfaces: &[InterfaceAddress]) -> Vec<SocketAddr> {
-    let targets: BTreeSet<SocketAddr> = interfaces
-        .iter()
-        .filter_map(|interface| {
-            let mask = u32::from(interface.netmask);
-            let host_mask = !mask;
-            let host_bits = host_mask.count_ones();
-            let contiguous = mask.leading_ones() + mask.trailing_zeros() == 32;
-            let viable = interface.up
-                && !interface.point_to_point
-                && !interface.ip.is_loopback()
-                && !interface.ip.is_link_local()
-                && !interface.ip.is_unspecified()
-                && !interface.ip.is_multicast()
-                && interface.ip != Ipv4Addr::BROADCAST
-                && contiguous
-                && (2..32).contains(&host_bits);
-            viable.then(|| {
-                SocketAddr::new(
-                    IpAddr::V4(Ipv4Addr::from(u32::from(interface.ip) | host_mask)),
-                    PORT,
-                )
-            })
-        })
-        .collect();
-
-    if targets.is_empty() {
-        vec![BROADCAST]
-    } else {
-        targets.into_iter().collect()
-    }
-}
-
 /// Derives one UDP broadcast address per viable local IPv4 subnet on port
-/// `38899`, falling back to `255.255.255.255:38899` if interface enumeration
-/// fails or finds no viable subnet.
+/// `38899` via [`wizlight::local_broadcast_targets`], falling back to
+/// `255.255.255.255:38899` if interface enumeration fails or finds no viable
+/// subnet.
 #[must_use]
 pub fn detect_broadcast_targets() -> Vec<SocketAddr> {
-    match local_ipv4_interfaces() {
-        Ok(interfaces) => broadcast_targets_from_interfaces(&interfaces),
-        Err(_) => vec![BROADCAST],
+    match local_broadcast_targets() {
+        Ok(targets) if !targets.is_empty() => targets,
+        _ => vec![BROADCAST],
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-    use tokio::net::UdpSocket;
-
-    #[test]
-    fn broadcast_detection_filters_and_deduplicates_subnets() {
-        let interfaces = vec![
-            // Viable LAN interface
-            InterfaceAddress {
-                ip: Ipv4Addr::new(192, 168, 0, 6),
-                netmask: Ipv4Addr::new(255, 255, 255, 0),
-                up: true,
-                point_to_point: false,
-            },
-            // Duplicate subnet on second IP
-            InterfaceAddress {
-                ip: Ipv4Addr::new(192, 168, 0, 42),
-                netmask: Ipv4Addr::new(255, 255, 255, 0),
-                up: true,
-                point_to_point: false,
-            },
-            // Second viable subnet
-            InterfaceAddress {
-                ip: Ipv4Addr::new(10, 0, 1, 5),
-                netmask: Ipv4Addr::new(255, 255, 0, 0),
-                up: true,
-                point_to_point: false,
-            },
-            // Loopback, down, link-local, and point-to-point should all be excluded
-            InterfaceAddress {
-                ip: Ipv4Addr::LOCALHOST,
-                netmask: Ipv4Addr::new(255, 0, 0, 0),
-                up: true,
-                point_to_point: false,
-            },
-            InterfaceAddress {
-                ip: Ipv4Addr::new(172, 16, 0, 1),
-                netmask: Ipv4Addr::new(255, 255, 255, 0),
-                up: false,
-                point_to_point: false,
-            },
-            InterfaceAddress {
-                ip: Ipv4Addr::new(169, 254, 1, 2),
-                netmask: Ipv4Addr::new(255, 255, 0, 0),
-                up: true,
-                point_to_point: false,
-            },
-            InterfaceAddress {
-                ip: Ipv4Addr::new(100, 64, 0, 2),
-                netmask: Ipv4Addr::new(255, 255, 255, 0),
-                up: true,
-                point_to_point: true,
-            },
-        ];
-
-        let targets = broadcast_targets_from_interfaces(&interfaces);
-        assert_eq!(
-            targets,
-            vec![
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 255, 255)), PORT),
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 255)), PORT),
-            ]
-        );
-    }
-
-    #[test]
-    fn broadcast_detection_falls_back_when_no_interface_is_viable() {
-        let targets = broadcast_targets_from_interfaces(&[InterfaceAddress {
-            ip: Ipv4Addr::LOCALHOST,
-            netmask: Ipv4Addr::new(255, 0, 0, 0),
-            up: true,
-            point_to_point: false,
-        }]);
-        assert_eq!(targets, vec![BROADCAST]);
-    }
+    use wizlight::mock::{MockBulb, Personality};
 
     #[tokio::test]
-    async fn discovery_session_enriches_and_marks_saved_bulbs_against_mock_udp() {
-        let mock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mock_addr = mock.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            let mut buf = [0u8; 1024];
-            for _ in 0..4 {
-                let Ok(Ok((len, peer))) =
-                    tokio::time::timeout(Duration::from_secs(2), mock.recv_from(&mut buf)).await
-                else {
-                    break;
-                };
-                let req: serde_json::Value = serde_json::from_slice(&buf[..len]).unwrap();
-                let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-                let reply = match method {
-                    "registration" => json!({
-                        "method": "registration",
-                        "env": "pro",
-                        "result": { "mac": "9877d5230f0a", "success": true }
-                    }),
-                    "getSystemConfig" => json!({
-                        "method": "getSystemConfig",
-                        "env": "pro",
-                        "result": {
-                            "mac": "9877d5230f0a",
-                            "moduleName": "ESP25_SHRGB_01",
-                            "fwVersion": "1.38.0"
-                        }
-                    }),
-                    _ => continue,
-                };
-                let bytes = serde_json::to_vec(&reply).unwrap();
-                let _ = mock.send_to(&bytes, peer).await;
-            }
-        });
+    async fn discovery_session_enriches_and_marks_saved_bulbs_against_mock_bulb() {
+        let mock = MockBulb::builder()
+            .personality(Personality::rgb())
+            .mac("9877d5230f0a")
+            .start()
+            .await;
 
         let mut saved_macs = HashSet::new();
         saved_macs.insert("98:77:D5:23:0F:0A".to_owned());
 
         let mut session = DiscoverySession::start(DiscoveryOptions {
-            targets: vec![mock_addr],
+            targets: vec![mock.addr()],
             interval: Duration::from_millis(100),
             system_config: true,
             retry_policy: RetryPolicy::default(),
@@ -652,58 +485,44 @@ mod tests {
 
         assert_eq!(found.mac, "9877d5230f0a");
         assert_eq!(found.ip, "127.0.0.1");
-        assert_eq!(found.port, mock_addr.port());
+        assert_eq!(found.port, mock.port());
         assert_eq!(found.model.as_deref(), Some("ESP25_SHRGB_01"));
         assert_eq!(found.firmware.as_deref(), Some("1.38.0"));
         assert_eq!(found.bulb_class.as_deref(), Some("RGB"));
         assert!(found.supports_colour);
         assert!(found.supports_kelvin);
         assert!(found.already_saved);
-
-        drop(session);
-        server.abort();
     }
 
-    #[cfg(feature = "colour")]
-    async fn spawn_mock_registration_bulb(
-        mac: &'static str,
-    ) -> (
-        SocketAddr,
-        tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        let mock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = mock.local_addr().unwrap();
-        let (pilot_tx, pilot_rx) = tokio::sync::mpsc::unbounded_channel();
+    #[tokio::test]
+    async fn discovery_session_derives_non_rgb_capabilities_from_mock_personality() {
+        let mock = MockBulb::builder()
+            .personality(Personality::tunable_white())
+            .mac("a8bb503ea5f4")
+            .start()
+            .await;
 
-        let handle = tokio::spawn(async move {
-            let mut buf = [0u8; 1024];
-            while let Ok(Ok((len, peer))) =
-                tokio::time::timeout(Duration::from_secs(5), mock.recv_from(&mut buf)).await
-            {
-                let Ok(req) = serde_json::from_slice::<serde_json::Value>(&buf[..len]) else {
-                    continue;
-                };
-                let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-                match method {
-                    "registration" => {
-                        let reply = json!({
-                            "method": "registration",
-                            "env": "pro",
-                            "result": { "mac": mac, "success": true }
-                        });
-                        let bytes = serde_json::to_vec(&reply).unwrap();
-                        let _ = mock.send_to(&bytes, peer).await;
-                    }
-                    "setPilot" => {
-                        let _ = pilot_tx.send(req);
-                    }
-                    _ => {}
-                }
-            }
-        });
+        let mut session = DiscoverySession::start(DiscoveryOptions {
+            targets: vec![mock.addr()],
+            interval: Duration::from_millis(100),
+            system_config: true,
+            retry_policy: RetryPolicy::default(),
+            saved_macs: HashSet::new(),
+        })
+        .await
+        .unwrap();
 
-        (addr, pilot_rx, handle)
+        let found = tokio::time::timeout(Duration::from_secs(2), session.recv())
+            .await
+            .expect("timed out waiting for tunable-white mock bulb")
+            .expect("discovery stream ended unexpectedly");
+
+        assert_eq!(found.mac, "a8bb503ea5f4");
+        assert_eq!(found.model.as_deref(), Some("ESP14_SHTW1C_01"));
+        assert_eq!(found.bulb_class.as_deref(), Some("TW"));
+        assert!(!found.supports_colour);
+        assert!(found.supports_kelvin);
+        assert!(!found.already_saved);
     }
 
     #[cfg(feature = "colour")]
@@ -711,12 +530,9 @@ mod tests {
     async fn resolve_saved_bulbs_heals_stale_ips_and_preserves_offline_bulbs() {
         use crate::config::BulbConfig;
 
-        let (mock1_addr, mut pilot1_rx, mock1_task) =
-            spawn_mock_registration_bulb("9877d5230f0a").await;
-        let (mock2_addr, _pilot2_rx, mock2_task) =
-            spawn_mock_registration_bulb("9877d523a4da").await;
-        let (unsaved_addr, _unsaved_rx, unsaved_task) =
-            spawn_mock_registration_bulb("112233445566").await;
+        let mock1 = MockBulb::builder().mac("9877d5230f0a").start().await;
+        let mock2 = MockBulb::builder().mac("9877d523a4da").start().await;
+        let unsaved = MockBulb::builder().mac("112233445566").start().await;
 
         let mut bulbs = vec![
             // Stale IP + colon-formatted uppercase MAC to verify normalisation.
@@ -730,7 +546,7 @@ mod tests {
         let resolved = resolve_saved_bulbs(
             &bulbs,
             ResolveOptions {
-                targets: vec![mock1_addr, mock2_addr, unsaved_addr],
+                targets: vec![mock1.addr(), mock2.addr(), unsaved.addr()],
                 timeout: Duration::from_millis(350),
                 interval: Duration::from_millis(80),
                 system_config: false,
@@ -745,7 +561,7 @@ mod tests {
         assert_eq!(resolved[0].mac, "9877d5230f0a");
         assert_eq!(resolved[0].previous_ip, "192.168.0.5");
         assert_eq!(resolved[0].current_ip, "127.0.0.1");
-        assert_eq!(resolved[0].port, mock1_addr.port());
+        assert_eq!(resolved[0].port, mock1.port());
         assert!(resolved[0].ip_changed());
 
         assert_eq!(resolved[1].id, "b2");
@@ -771,19 +587,25 @@ mod tests {
             let runner = BulbRunner::connect(addr, bulbs[0].clone(), 5)
                 .await
                 .unwrap();
-            let pilot = tokio::time::timeout(Duration::from_secs(2), pilot1_rx.recv())
-                .await
-                .expect("timed out waiting for setPilot on healed bulb")
-                .expect("pilot channel closed");
-            assert_eq!(pilot["method"], json!("setPilot"));
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !mock1
+                .requests()
+                .iter()
+                .any(|raw| raw.contains("\"setPilot\""))
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                mock1
+                    .requests()
+                    .iter()
+                    .any(|raw| raw.contains("\"setPilot\"")),
+                "expected setPilot on healed mock bulb, got: {:?}",
+                mock1.requests()
+            );
             runner.shutdown().await;
         }
-        #[cfg(not(feature = "engine"))]
-        let _ = &mut pilot1_rx;
-
-        mock1_task.abort();
-        mock2_task.abort();
-        unsaved_task.abort();
     }
 
     #[cfg(feature = "colour")]
@@ -791,7 +613,7 @@ mod tests {
     async fn resolve_saved_bulbs_stops_early_when_all_saved_bulbs_answer() {
         use crate::config::BulbConfig;
 
-        let (mock_addr, _pilot_rx, mock_task) = spawn_mock_registration_bulb("9877d5230f0a").await;
+        let mock = MockBulb::builder().mac("9877d5230f0a").start().await;
         let bulbs = vec![BulbConfig::new(
             "b1",
             "Lamp 1",
@@ -803,7 +625,7 @@ mod tests {
         let resolved = resolve_saved_bulbs(
             &bulbs,
             ResolveOptions {
-                targets: vec![mock_addr],
+                targets: vec![mock.addr()],
                 timeout: Duration::from_secs(10),
                 interval: Duration::from_millis(100),
                 system_config: false,
@@ -819,7 +641,6 @@ mod tests {
             "expected early exit once all bulbs answered, took {:?}",
             started.elapsed()
         );
-        mock_task.abort();
     }
 
     #[cfg(feature = "colour")]
