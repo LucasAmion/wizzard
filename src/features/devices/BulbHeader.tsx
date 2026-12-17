@@ -4,8 +4,39 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { formatMac } from "@/lib/colour";
 import type { BulbConfig, BulbPreview } from "@/lib/ipc";
-import { Check, Pencil, Trash2, X } from "lucide-react";
+import {
+  Check,
+  Pencil,
+  Trash2,
+  Wifi,
+  WifiHigh,
+  WifiLow,
+  WifiZero,
+  X,
+} from "lucide-react";
 import { useState, type FormEvent } from "react";
+
+function SignalIcon({ rssi }: { rssi: number }) {
+  const tier =
+    rssi >= -55
+      ? { Icon: Wifi, label: "Strong", className: "text-emerald-300" }
+      : rssi >= -67
+        ? { Icon: WifiHigh, label: "Good", className: "text-emerald-300/80" }
+        : rssi >= -78
+          ? { Icon: WifiLow, label: "Weak", className: "text-amber-300" }
+          : { Icon: WifiZero, label: "Poor", className: "text-red-300" };
+  const title = `${tier.label} Wi-Fi signal (${rssi} dBm)`;
+  const { Icon } = tier;
+  return (
+    <span
+      className={`inline-flex items-center ${tier.className}`}
+      title={title}
+      aria-label={title}
+    >
+      <Icon className="h-3.5 w-3.5" />
+    </span>
+  );
+}
 
 interface BulbHeaderProps {
   bulb: BulbConfig;
@@ -130,9 +161,7 @@ export function BulbHeader({
             <span className="text-muted-foreground/80">fw {bulb.firmware}</span>
           )}
           {isOnline && preview?.rssi !== undefined && (
-            <span className="font-mono text-muted-foreground/75">
-              {preview.rssi} dBm
-            </span>
+            <SignalIcon rssi={preview.rssi} />
           )}
         </div>
       </div>
