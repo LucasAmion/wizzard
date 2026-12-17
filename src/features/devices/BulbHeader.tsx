@@ -119,7 +119,7 @@ export function BulbHeader({
             </Button>
           </form>
         ) : (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2.5">
             <h2 className="truncate text-2xl font-semibold tracking-tight text-foreground">
               {bulb.name}
             </h2>
@@ -136,18 +136,20 @@ export function BulbHeader({
             >
               <Pencil className="h-4 w-4" />
             </Button>
+            {isOnline ? (
+              <Badge variant="success">Online</Badge>
+            ) : isOffline ? (
+              <Badge variant="destructive">Offline</Badge>
+            ) : (
+              <Badge variant="secondary">Checking…</Badge>
+            )}
+            {isOnline && preview?.rssi !== undefined && (
+              <SignalIcon rssi={preview.rssi} />
+            )}
           </div>
         )}
 
         <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          {isOnline ? (
-            <Badge variant="success">Online</Badge>
-          ) : isOffline ? (
-            <Badge variant="destructive">Offline</Badge>
-          ) : (
-            <Badge variant="secondary">Checking…</Badge>
-          )}
-          <span aria-hidden="true">•</span>
           <span className="font-mono">{bulb.ip}</span>
           <span aria-hidden="true">•</span>
           <span className="font-mono">{formatMac(bulb.mac)}</span>
@@ -159,9 +161,6 @@ export function BulbHeader({
           )}
           {bulb.firmware && (
             <span className="text-muted-foreground/80">fw {bulb.firmware}</span>
-          )}
-          {isOnline && preview?.rssi !== undefined && (
-            <SignalIcon rssi={preview.rssi} />
           )}
         </div>
       </div>
