@@ -80,6 +80,8 @@ pub trait FrameSink: Send {
     fn flush(&mut self) {}
 }
 
+pub use crate::BulbReachability;
+
 /// Live preview snapshot for a single bulb.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreviewSnapshot {
@@ -98,6 +100,18 @@ pub struct PreviewSnapshot {
 }
 
 impl PreviewSnapshot {
+    /// Computes a [`PreviewSnapshot`] directly from a [`BulbConfig`] using
+    /// [`RawRgbMixer`].
+    #[must_use]
+    pub fn from_config(config: &BulbConfig) -> Self {
+        Self::from_state(
+            config.enabled,
+            config.colour.constant.colour,
+            config.brightness.constant.value,
+            &RawRgbMixer,
+        )
+    }
+
     fn from_state(enabled: bool, colour: Hsv, brightness: f32, mixer: &dyn ColourMixer) -> Self {
         let brightness = clamp_unit(brightness);
         let effective_v = if enabled {

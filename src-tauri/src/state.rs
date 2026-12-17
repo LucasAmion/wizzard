@@ -7,10 +7,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use wizzard_core::colour::Hsv;
+use wizzard_core::colour::{Hsv, Rgb};
 use wizzard_core::config::{
     AppConfig, BulbConfig, ConstantBrightnessConfig, DEFAULT_TICK_RATE_HZ, Settings,
     default_config_path, load_from_path, save_to_path,
@@ -19,17 +19,51 @@ use wizzard_core::discovery::{
     DiscoveredBulb, DiscoveryOptions, DiscoverySession, ResolveOptions, ResolvedBulb,
     apply_resolved_ips, normalise_mac, resolve_saved_bulbs,
 };
-use wizzard_core::engine::BulbRunner;
+use wizzard_core::engine::{BulbReachability, BulbRunner, PreviewSnapshot};
+use wizzard_core::liveness::{LivenessConfig, LivenessEvent, LivenessMonitor, WatchedBulb};
 
 const DEFAULT_WIZ_PORT: u16 = 38899;
 const DEFAULT_DISCOVERY_DURATION: Duration = Duration::from_secs(5);
+/// Minimum interval between preview frames emitted over Tauri's IPC `Channel`
+/// (20 Hz maximum rate to avoid high-frequency event instability).
+pub const PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(50);
+/// Window after a local write during which external `syncPilot` power fields
+/// are ignored so in-flight commands do not fight stale push echoes.
+const LOCAL_WRITE_GRACE: Duration = Duration::from_millis(2_500);
+
 pub const BULBS_RESOLVED_EVENT: &str = "bulbs-resolved";
+pub const BULB_POWER_SYNCED_EVENT: &str = "bulb-power-synced";
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DiscoveryEvent {
     Found { bulb: DiscoveredBulb },
     Finished,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BulbPowerSynced {
+    pub id: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BulbPreview {
+    pub id: String,
+    pub reachability: BulbReachability,
+    pub enabled: bool,
+    pub colour: Hsv,
+    pub brightness: f32,
+    pub effective_v: f32,
+    pub rgb: Rgb,
+    pub hex: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rssi: Option<i32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct PreviewBatch {
+    pub bulbs: Vec<BulbPreview>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -74,6 +108,35 @@ impl StartupResolveHandle {
     }
 }
 
+struct PreviewSubscriptionHandle {
+    sub_id: u64,
+    cancel_tx: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl PreviewSubscriptionHandle {
+    async fn stop(mut self) {
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.task.await;
+    }
+}
+
+struct LivenessHandle {
+    monitor: Option<LivenessMonitor>,
+    event_task: JoinHandle<()>,
+}
+
+impl LivenessHandle {
+    async fn stop(mut self) {
+        if let Some(monitor) = self.monitor.take() {
+            monitor.shutdown().await;
+        }
+        let _ = self.event_task.await;
+    }
+}
+
 struct InnerState {
     config: AppConfig,
     config_path: Option<PathBuf>,
@@ -81,6 +144,15 @@ struct InnerState {
     config_revision: u64,
     last_persisted_revision: u64,
     runners: HashMap<String, BulbRunner>,
+    reachability: HashMap<String, BulbReachability>,
+    rssi: HashMap<String, i32>,
+    live_snapshots: HashMap<String, PreviewSnapshot>,
+    last_local_write: HashMap<String, Instant>,
+    preview_tx: watch::Sender<PreviewBatch>,
+    preview_subscription: Option<PreviewSubscriptionHandle>,
+    preview_generation: u64,
+    liveness: Option<LivenessHandle>,
+    app_handle: Option<AppHandle>,
     discovery: Option<DiscoveryHandle>,
     startup_resolve: Option<StartupResolveHandle>,
     shutting_down: bool,
@@ -94,6 +166,21 @@ impl InnerState {
         config_path: Option<PathBuf>,
         persistence_blocked: Option<String>,
     ) -> Self {
+        let mut reachability = HashMap::with_capacity(config.bulbs.len());
+        let mut live_snapshots = HashMap::with_capacity(config.bulbs.len());
+        for bulb in &config.bulbs {
+            reachability.insert(bulb.id.clone(), BulbReachability::Checking);
+            live_snapshots.insert(bulb.id.clone(), PreviewSnapshot::from_config(bulb));
+        }
+
+        let initial_batch = build_preview_batch(
+            &config.bulbs,
+            &reachability,
+            &HashMap::new(),
+            &live_snapshots,
+        );
+        let (preview_tx, _preview_rx) = watch::channel(initial_batch);
+
         Self {
             config,
             config_path,
@@ -101,6 +188,15 @@ impl InnerState {
             config_revision: 0,
             last_persisted_revision: 0,
             runners: HashMap::new(),
+            reachability,
+            rssi: HashMap::new(),
+            live_snapshots,
+            last_local_write: HashMap::new(),
+            preview_tx,
+            preview_subscription: None,
+            preview_generation: 0,
+            liveness: None,
+            app_handle: None,
             discovery: None,
             startup_resolve: None,
             shutting_down: false,
@@ -111,6 +207,56 @@ impl InnerState {
 
     fn mark_dirty(&mut self) {
         self.config_revision = self.config_revision.saturating_add(1);
+    }
+
+    fn publish_preview(&self) {
+        let batch = build_preview_batch(
+            &self.config.bulbs,
+            &self.reachability,
+            &self.rssi,
+            &self.live_snapshots,
+        );
+        self.preview_tx.send_if_modified(|current| {
+            if *current == batch {
+                false
+            } else {
+                *current = batch;
+                true
+            }
+        });
+    }
+
+    fn watch_in_liveness(&self, bulb: &BulbConfig, initial_reachability: BulbReachability) {
+        let Some(monitor) = self.liveness.as_ref().and_then(|h| h.monitor.as_ref()) else {
+            return;
+        };
+        let Ok(ip) = bulb.ip.trim().parse::<IpAddr>() else {
+            return;
+        };
+        monitor.watch_bulb(WatchedBulb {
+            id: bulb.id.clone(),
+            mac: bulb.mac.clone(),
+            addr: SocketAddr::new(ip, DEFAULT_WIZ_PORT),
+            initial_reachability,
+        });
+    }
+
+    fn unwatch_in_liveness(&self, id: &str) {
+        if let Some(monitor) = self.liveness.as_ref().and_then(|h| h.monitor.as_ref()) {
+            monitor.unwatch_bulb(id);
+        }
+    }
+
+    fn notify_liveness_command(&self, id: &str) {
+        if let Some(monitor) = self.liveness.as_ref().and_then(|h| h.monitor.as_ref()) {
+            monitor.notify_command_sent(id);
+        }
+    }
+
+    fn refresh_liveness_push(&self) {
+        if let Some(monitor) = self.liveness.as_ref().and_then(|h| h.monitor.as_ref()) {
+            monitor.refresh_push();
+        }
     }
 
     fn allocate_bulb_id(&mut self) -> String {
@@ -128,6 +274,84 @@ impl InnerState {
             .iter()
             .map(|b| normalise_mac(&b.mac).unwrap_or_else(|| b.mac.to_ascii_lowercase()))
             .collect()
+    }
+}
+
+fn build_preview_batch(
+    bulbs: &[BulbConfig],
+    reachability: &HashMap<String, BulbReachability>,
+    rssi: &HashMap<String, i32>,
+    live_snapshots: &HashMap<String, PreviewSnapshot>,
+) -> PreviewBatch {
+    let items = bulbs
+        .iter()
+        .map(|bulb| {
+            let status = reachability
+                .get(&bulb.id)
+                .copied()
+                .unwrap_or(BulbReachability::Checking);
+            let snap = live_snapshots
+                .get(&bulb.id)
+                .copied()
+                .unwrap_or_else(|| PreviewSnapshot::from_config(bulb));
+            BulbPreview {
+                id: bulb.id.clone(),
+                reachability: status,
+                enabled: snap.enabled,
+                colour: snap.colour,
+                brightness: snap.brightness,
+                effective_v: snap.effective_v,
+                rgb: snap.rgb,
+                hex: snap.rgb.to_hex(),
+                rssi: rssi.get(&bulb.id).copied(),
+            }
+        })
+        .collect();
+    PreviewBatch { bulbs: items }
+}
+
+async fn drive_preview_stream<F>(
+    mut rx: watch::Receiver<PreviewBatch>,
+    mut cancel_rx: oneshot::Receiver<()>,
+    min_interval: Duration,
+    mut emit: F,
+) where
+    F: FnMut(PreviewBatch) -> bool,
+{
+    let initial = rx.borrow_and_update().clone();
+    if !emit(initial.clone()) {
+        return;
+    }
+    let mut last_sent = Instant::now();
+    let mut last_payload = initial;
+
+    loop {
+        tokio::select! {
+            _ = &mut cancel_rx => break,
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+        }
+
+        let elapsed = last_sent.elapsed();
+        if elapsed < min_interval {
+            tokio::select! {
+                _ = &mut cancel_rx => break,
+                _ = tokio::time::sleep(min_interval - elapsed) => {}
+            }
+        }
+
+        let latest = rx.borrow_and_update().clone();
+        if latest == last_payload {
+            continue;
+        }
+        if !emit(latest.clone()) {
+            break;
+        }
+        last_sent = Instant::now();
+        last_payload = latest;
     }
 }
 
@@ -209,69 +433,135 @@ impl AppState {
         Ok(())
     }
 
-    pub async fn start_saved_bulbs_and_resolve(&self, app_handle: AppHandle) {
-        let (saved_bulbs, tick_rate_hz) = {
+    fn spawn_runner_preview_watcher(&self, id: String, mut rx: watch::Receiver<PreviewSnapshot>) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+                let snap = *rx.borrow_and_update();
+                let mut guard = state.inner.lock().await;
+                if guard.shutting_down {
+                    break;
+                }
+                if !guard.runners.contains_key(&id) {
+                    break;
+                }
+                guard.live_snapshots.insert(id.clone(), snap);
+                guard.publish_preview();
+            }
+        });
+    }
+
+    async fn ensure_runner_connected(
+        &self,
+        bulb_cfg: &BulbConfig,
+        addr: SocketAddr,
+        tick_rate_hz: u16,
+        replace_existing: bool,
+    ) {
+        if !replace_existing {
             let guard = self.inner.lock().await;
-            (
-                guard.config.bulbs.clone(),
-                guard.config.settings.tick_rate_hz,
-            )
+            if let Some(existing) = guard.runners.get(&bulb_cfg.id) {
+                existing.force_resend();
+                return;
+            }
+        }
+
+        let new_runner = match BulbRunner::connect(addr, bulb_cfg.clone(), tick_rate_hz).await {
+            Ok(runner) => runner,
+            Err(err) => {
+                eprintln!(
+                    "WiZzard: failed to open socket for bulb {} ({addr}): {err}",
+                    bulb_cfg.name
+                );
+                return;
+            }
+        };
+
+        let preview_rx = new_runner.subscribe_preview();
+        let initial_snap = new_runner.preview();
+
+        let old_runner = {
+            let mut guard = self.inner.lock().await;
+            if guard.shutting_down {
+                drop(guard);
+                new_runner.shutdown().await;
+                return;
+            }
+            let current = guard
+                .config
+                .bulbs
+                .iter()
+                .find(|b| b.id == bulb_cfg.id)
+                .cloned();
+            match current {
+                Some(latest) => {
+                    if latest != *bulb_cfg {
+                        new_runner.apply_config(latest);
+                    }
+                    guard
+                        .live_snapshots
+                        .insert(bulb_cfg.id.clone(), initial_snap);
+                    let old = guard.runners.insert(bulb_cfg.id.clone(), new_runner);
+                    guard.publish_preview();
+                    old
+                }
+                None => {
+                    drop(guard);
+                    new_runner.shutdown().await;
+                    return;
+                }
+            }
+        };
+
+        self.spawn_runner_preview_watcher(bulb_cfg.id.clone(), preview_rx);
+
+        if let Some(old) = old_runner {
+            old.shutdown().await;
+        }
+    }
+
+    pub async fn start_saved_bulbs_and_resolve(&self, app_handle: AppHandle) {
+        let (monitor, mut liveness_rx) = LivenessMonitor::start(LivenessConfig::default()).await;
+        let event_state = self.clone();
+        let event_task = tokio::spawn(async move {
+            while let Some(event) = liveness_rx.recv().await {
+                event_state.handle_liveness_event(event).await;
+            }
+        });
+
+        let saved_bulbs = {
+            let mut guard = self.inner.lock().await;
+            if guard.shutting_down {
+                drop(guard);
+                monitor.shutdown().await;
+                let _ = event_task.await;
+                return;
+            }
+            guard.app_handle = Some(app_handle.clone());
+            guard.liveness = Some(LivenessHandle {
+                monitor: Some(monitor),
+                event_task,
+            });
+            let saved = guard.config.bulbs.clone();
+            for bulb in &saved {
+                guard
+                    .reachability
+                    .insert(bulb.id.clone(), BulbReachability::Checking);
+                guard.watch_in_liveness(bulb, BulbReachability::Checking);
+            }
+            guard.publish_preview();
+            saved
         };
 
         if saved_bulbs.is_empty() {
             return;
         }
 
-        // Connect saved bulbs immediately at their last-known IP so the common
-        // unchanged-IP case starts streaming with zero startup delay.
-        for bulb in &saved_bulbs {
-            if self.inner.lock().await.shutting_down {
-                return;
-            }
-            let Ok(ip) = bulb.ip.trim().parse::<IpAddr>() else {
-                eprintln!(
-                    "WiZzard: saved bulb {} has invalid IP {:?}; waiting for MAC resolution",
-                    bulb.name, bulb.ip
-                );
-                continue;
-            };
-            let addr = SocketAddr::new(ip, DEFAULT_WIZ_PORT);
-            match BulbRunner::connect(addr, bulb.clone(), tick_rate_hz).await {
-                Ok(runner) => {
-                    let mut guard = self.inner.lock().await;
-                    let current = if guard.shutting_down {
-                        None
-                    } else {
-                        guard.config.bulbs.iter().find(|b| b.id == bulb.id).cloned()
-                    };
-                    match current {
-                        Some(latest) if !guard.runners.contains_key(&bulb.id) => {
-                            if latest != *bulb {
-                                runner.apply_config(latest);
-                            }
-                            guard.runners.insert(bulb.id.clone(), runner);
-                        }
-                        _ => {
-                            drop(guard);
-                            runner.shutdown().await;
-                        }
-                    }
-                }
-                Err(err) => {
-                    eprintln!(
-                        "WiZzard: failed to open socket for saved bulb {} ({addr}): {err}",
-                        bulb.name
-                    );
-                }
-            }
-        }
-
-        if self.inner.lock().await.shutting_down {
-            return;
-        }
-
         // Kick off a bounded MAC-based IP re-resolution sweep in the background
-        // to heal any bulb whose IP moved over DHCP.
+        // to heal any bulb whose IP moved over DHCP while offline.
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
         let state = self.clone();
         let task = tokio::spawn(async move {
@@ -291,6 +581,10 @@ impl AppState {
             if !resolved.is_empty() {
                 state.apply_resolutions(resolved, Some(&app_handle)).await;
             }
+
+            // Discovery uses `register: false`, which clears existing push
+            // registrations on the bulb; restore them immediately.
+            state.inner.lock().await.refresh_liveness_push();
         });
 
         let previous = {
@@ -311,6 +605,203 @@ impl AppState {
         }
     }
 
+    async fn handle_liveness_event(&self, event: LivenessEvent) {
+        match event {
+            LivenessEvent::ReachabilityChanged {
+                id,
+                reachability,
+                pilot,
+            } => {
+                let mut runner_to_shutdown: Option<BulbRunner> = None;
+                let mut connect_target: Option<(BulbConfig, SocketAddr, u16)> = None;
+                let mut synced_power: Option<(AppHandle, BulbPowerSynced)> = None;
+                let mut need_persist = false;
+
+                {
+                    let mut guard = self.inner.lock().await;
+                    if guard.shutting_down {
+                        return;
+                    }
+                    let Some(idx) = guard.config.bulbs.iter().position(|b| b.id == id) else {
+                        return;
+                    };
+                    let previous = guard
+                        .reachability
+                        .insert(id.clone(), reachability)
+                        .unwrap_or(BulbReachability::Checking);
+
+                    if let Some(rssi) = pilot.as_ref().and_then(|p| p.rssi) {
+                        guard.rssi.insert(id.clone(), rssi);
+                    }
+
+                    match reachability {
+                        BulbReachability::Online => {
+                            // On initial startup probe (`Checking -> Online`),
+                            // respect an already soft-off bulb (`state: false`)
+                            // so launching WiZzard does not wake up a turned-off
+                            // lamp. On `Offline -> Online` (wall power back on),
+                            // keep WiZzard's configured `enabled` and restore
+                            // the configured colour immediately.
+                            if previous == BulbReachability::Checking
+                                && pilot.as_ref().and_then(|p| p.state) == Some(false)
+                                && guard.config.bulbs[idx].enabled
+                            {
+                                guard.config.bulbs[idx].enabled = false;
+                                guard.mark_dirty();
+                                need_persist = true;
+                                let snap = PreviewSnapshot::from_config(&guard.config.bulbs[idx]);
+                                guard.live_snapshots.insert(id.clone(), snap);
+                                if let Some(handle) = guard.app_handle.clone() {
+                                    synced_power = Some((
+                                        handle,
+                                        BulbPowerSynced {
+                                            id: id.clone(),
+                                            enabled: false,
+                                        },
+                                    ));
+                                }
+                            }
+
+                            let bulb_cfg = guard.config.bulbs[idx].clone();
+                            let tick_rate_hz = guard.config.settings.tick_rate_hz;
+                            if let Ok(ip) = bulb_cfg.ip.trim().parse::<IpAddr>() {
+                                connect_target = Some((
+                                    bulb_cfg,
+                                    SocketAddr::new(ip, DEFAULT_WIZ_PORT),
+                                    tick_rate_hz,
+                                ));
+                            }
+                        }
+                        BulbReachability::Offline => {
+                            runner_to_shutdown = guard.runners.remove(&id);
+                            let snap = PreviewSnapshot::from_config(&guard.config.bulbs[idx]);
+                            guard.live_snapshots.insert(id.clone(), snap);
+                        }
+                        BulbReachability::Checking => {}
+                    }
+
+                    guard.publish_preview();
+                }
+
+                if let Some(runner) = runner_to_shutdown {
+                    runner.shutdown().await;
+                }
+                if need_persist && let Err(err) = self.persist_latest().await {
+                    eprintln!("WiZzard: failed to persist synced bulb power state: {err}");
+                }
+                if let Some((handle, payload)) = synced_power {
+                    let _ = handle.emit(BULB_POWER_SYNCED_EVENT, &payload);
+                }
+                if let Some((bulb_cfg, addr, tick_rate_hz)) = connect_target {
+                    self.ensure_runner_connected(&bulb_cfg, addr, tick_rate_hz, false)
+                        .await;
+                }
+            }
+            LivenessEvent::Rebooted { id, addr } => {
+                let mut ip_resolution: Option<(ResolvedBulb, Option<AppHandle>)> = None;
+                let mut connect_same_ip: Option<(BulbConfig, SocketAddr, u16)> = None;
+
+                {
+                    let mut guard = self.inner.lock().await;
+                    if guard.shutting_down {
+                        return;
+                    }
+                    let Some(bulb) = guard.config.bulbs.iter().find(|b| b.id == id).cloned() else {
+                        return;
+                    };
+                    guard
+                        .reachability
+                        .insert(id.clone(), BulbReachability::Online);
+                    guard.publish_preview();
+
+                    let observed_ip = addr.ip().to_string();
+                    if bulb.ip != observed_ip {
+                        ip_resolution = Some((
+                            ResolvedBulb {
+                                id: bulb.id.clone(),
+                                mac: normalise_mac(&bulb.mac)
+                                    .unwrap_or_else(|| bulb.mac.to_ascii_lowercase()),
+                                previous_ip: bulb.ip,
+                                current_ip: observed_ip,
+                                port: addr.port(),
+                                model: bulb.model,
+                                firmware: bulb.firmware,
+                            },
+                            guard.app_handle.clone(),
+                        ));
+                    } else if let Some(runner) = guard.runners.get(&id) {
+                        runner.force_resend();
+                    } else {
+                        connect_same_ip = Some((bulb, addr, guard.config.settings.tick_rate_hz));
+                    }
+                }
+
+                if let Some((resolved, handle)) = ip_resolution {
+                    self.apply_resolutions(vec![resolved], handle.as_ref())
+                        .await;
+                } else if let Some((bulb_cfg, addr, tick_rate_hz)) = connect_same_ip {
+                    self.ensure_runner_connected(&bulb_cfg, addr, tick_rate_hz, false)
+                        .await;
+                }
+            }
+            LivenessEvent::ExternalPilot { id, pilot } => {
+                let mut synced_power: Option<(AppHandle, BulbPowerSynced)> = None;
+                let mut need_persist = false;
+
+                {
+                    let mut guard = self.inner.lock().await;
+                    if guard.shutting_down {
+                        return;
+                    }
+                    let Some(idx) = guard.config.bulbs.iter().position(|b| b.id == id) else {
+                        return;
+                    };
+
+                    if let Some(rssi) = pilot.rssi {
+                        guard.rssi.insert(id.clone(), rssi);
+                    }
+
+                    let within_local_grace = guard
+                        .last_local_write
+                        .get(&id)
+                        .is_some_and(|t| t.elapsed() < LOCAL_WRITE_GRACE);
+
+                    if !within_local_grace
+                        && let Some(external_state) = pilot.state
+                        && guard.config.bulbs[idx].enabled != external_state
+                    {
+                        guard.config.bulbs[idx].enabled = external_state;
+                        guard.mark_dirty();
+                        need_persist = true;
+                        let snap = PreviewSnapshot::from_config(&guard.config.bulbs[idx]);
+                        guard.live_snapshots.insert(id.clone(), snap);
+                        if let Some(runner) = guard.runners.get(&id) {
+                            runner.set_enabled(external_state);
+                        }
+                        if let Some(handle) = guard.app_handle.clone() {
+                            synced_power = Some((
+                                handle,
+                                BulbPowerSynced {
+                                    id: id.clone(),
+                                    enabled: external_state,
+                                },
+                            ));
+                        }
+                    }
+
+                    guard.publish_preview();
+                }
+
+                if need_persist && let Err(err) = self.persist_latest().await {
+                    eprintln!("WiZzard: failed to persist external power change: {err}");
+                }
+                if let Some((handle, payload)) = synced_power {
+                    let _ = handle.emit(BULB_POWER_SYNCED_EVENT, &payload);
+                }
+            }
+        }
+    }
+
     async fn apply_resolutions(&self, resolved: Vec<ResolvedBulb>, app_handle: Option<&AppHandle>) {
         let (changed, reconnect_targets, config_dirty) = {
             let mut guard = self.inner.lock().await;
@@ -325,11 +816,7 @@ impl AppState {
             let tick_rate_hz = guard.config.settings.tick_rate_hz;
             let mut reconnect_targets = Vec::new();
             for entry in &resolved {
-                let needs_connect =
-                    changed_ids.contains(&entry.id) || !guard.runners.contains_key(&entry.id);
-                if !needs_connect {
-                    continue;
-                }
+                let ip_moved = changed_ids.contains(&entry.id);
                 let Some(addr) = entry.socket_addr() else {
                     continue;
                 };
@@ -340,10 +827,22 @@ impl AppState {
                     .find(|b| b.id == entry.id)
                     .cloned()
                 {
-                    reconnect_targets.push((bulb_cfg, addr, tick_rate_hz));
+                    if ip_moved {
+                        guard
+                            .reachability
+                            .insert(entry.id.clone(), BulbReachability::Online);
+                        guard.watch_in_liveness(&bulb_cfg, BulbReachability::Online);
+                        reconnect_targets.push((bulb_cfg, addr, tick_rate_hz, true));
+                    } else if !guard.runners.contains_key(&entry.id) {
+                        guard
+                            .reachability
+                            .insert(entry.id.clone(), BulbReachability::Online);
+                        reconnect_targets.push((bulb_cfg, addr, tick_rate_hz, false));
+                    }
                 }
             }
 
+            guard.publish_preview();
             (changed, reconnect_targets, config_dirty)
         };
 
@@ -351,42 +850,9 @@ impl AppState {
             eprintln!("WiZzard: failed to persist resolved bulb IPs: {err}");
         }
 
-        for (bulb_cfg, addr, tick_rate_hz) in reconnect_targets {
-            match BulbRunner::connect(addr, bulb_cfg.clone(), tick_rate_hz).await {
-                Ok(new_runner) => {
-                    let old_runner = {
-                        let mut guard = self.inner.lock().await;
-                        match guard
-                            .config
-                            .bulbs
-                            .iter()
-                            .find(|b| b.id == bulb_cfg.id)
-                            .cloned()
-                        {
-                            Some(latest) => {
-                                if latest != bulb_cfg {
-                                    new_runner.apply_config(latest);
-                                }
-                                guard.runners.insert(bulb_cfg.id.clone(), new_runner)
-                            }
-                            None => {
-                                drop(guard);
-                                new_runner.shutdown().await;
-                                continue;
-                            }
-                        }
-                    };
-                    if let Some(old) = old_runner {
-                        old.shutdown().await;
-                    }
-                }
-                Err(err) => {
-                    eprintln!(
-                        "WiZzard: failed to reconnect bulb {} at {addr}: {err}",
-                        bulb_cfg.name
-                    );
-                }
-            }
+        for (bulb_cfg, addr, tick_rate_hz, replace_existing) in reconnect_targets {
+            self.ensure_runner_connected(&bulb_cfg, addr, tick_rate_hz, replace_existing)
+                .await;
         }
 
         if !changed.is_empty()
@@ -398,6 +864,87 @@ impl AppState {
 
     pub async fn get_config(&self) -> AppConfig {
         self.inner.lock().await.config.clone()
+    }
+
+    pub async fn subscribe_previews(&self, on_event: Channel<PreviewBatch>) -> u64 {
+        let (sub_id, rx, previous) = {
+            let mut guard = self.inner.lock().await;
+            guard.preview_generation = guard.preview_generation.saturating_add(1);
+            let sub_id = guard.preview_generation;
+            let rx = guard.preview_tx.subscribe();
+            (sub_id, rx, guard.preview_subscription.take())
+        };
+
+        if let Some(prev) = previous {
+            prev.stop().await;
+        }
+
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let state = self.clone();
+        let task = tokio::spawn(async move {
+            drive_preview_stream(rx, cancel_rx, PREVIEW_MIN_INTERVAL, move |batch| {
+                on_event.send(batch).is_ok()
+            })
+            .await;
+
+            let mut guard = state.inner.lock().await;
+            if guard
+                .preview_subscription
+                .as_ref()
+                .is_some_and(|h| h.sub_id == sub_id)
+            {
+                guard.preview_subscription = None;
+            }
+        });
+
+        let mut guard = self.inner.lock().await;
+        if guard.shutting_down || guard.preview_generation != sub_id {
+            drop(guard);
+            let _ = cancel_tx.send(());
+            let _ = task.await;
+            return sub_id;
+        }
+        let older = guard
+            .preview_subscription
+            .replace(PreviewSubscriptionHandle {
+                sub_id,
+                cancel_tx: Some(cancel_tx),
+                task,
+            });
+        drop(guard);
+        if let Some(older) = older {
+            older.stop().await;
+        }
+        sub_id
+    }
+
+    pub async fn unsubscribe_previews(&self, subscription_id: Option<u64>) {
+        let handle = {
+            let mut guard = self.inner.lock().await;
+            match subscription_id {
+                None => {
+                    guard.preview_generation = guard.preview_generation.saturating_add(1);
+                    guard.preview_subscription.take()
+                }
+                Some(target_id) => {
+                    if guard.preview_generation == target_id {
+                        guard.preview_generation = guard.preview_generation.saturating_add(1);
+                    }
+                    if guard
+                        .preview_subscription
+                        .as_ref()
+                        .is_some_and(|h| h.sub_id == target_id)
+                    {
+                        guard.preview_subscription.take()
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        if let Some(handle) = handle {
+            handle.stop().await;
+        }
     }
 
     pub async fn start_discovery(
@@ -468,6 +1015,8 @@ impl AppState {
             {
                 guard.discovery = None;
             }
+            // Restore push registrations cleared by discovery's `register: false`.
+            guard.refresh_liveness_push();
         });
 
         let mut guard = self.inner.lock().await;
@@ -547,6 +1096,7 @@ impl AppState {
         if let Some(handle) = handle {
             handle.stop().await;
         }
+        self.inner.lock().await.refresh_liveness_push();
     }
 
     pub async fn connect_bulb(&self, request: ConnectBulbRequest) -> Result<BulbConfig, String> {
@@ -584,6 +1134,8 @@ impl AppState {
         let runner = BulbRunner::connect(addr, bulb_cfg.clone(), tick_rate_hz)
             .await
             .map_err(|err| format!("failed to connect to bulb at {addr}: {err}"))?;
+        let preview_rx = runner.subscribe_preview();
+        let initial_snap = runner.preview();
 
         {
             let mut guard = self.inner.lock().await;
@@ -598,10 +1150,19 @@ impl AppState {
                 return Err(format!("bulb with MAC {} is already saved", bulb_cfg.mac));
             }
             guard.runners.insert(bulb_cfg.id.clone(), runner);
+            guard
+                .reachability
+                .insert(bulb_cfg.id.clone(), BulbReachability::Online);
+            guard
+                .live_snapshots
+                .insert(bulb_cfg.id.clone(), initial_snap);
             guard.config.bulbs.push(bulb_cfg.clone());
             guard.mark_dirty();
+            guard.watch_in_liveness(&bulb_cfg, BulbReachability::Online);
+            guard.publish_preview();
         }
 
+        self.spawn_runner_preview_watcher(bulb_cfg.id.clone(), preview_rx);
         self.persist_latest().await?;
         Ok(bulb_cfg)
     }
@@ -636,8 +1197,15 @@ impl AppState {
             if guard.config.bulbs.len() == before {
                 return Err(format!("unknown bulb id: {id}"));
             }
+            guard.unwatch_in_liveness(id);
+            guard.reachability.remove(id);
+            guard.rssi.remove(id);
+            guard.live_snapshots.remove(id);
+            guard.last_local_write.remove(id);
             guard.mark_dirty();
-            guard.runners.remove(id)
+            let runner = guard.runners.remove(id);
+            guard.publish_preview();
+            runner
         };
         if let Some(runner) = runner {
             runner.shutdown().await;
@@ -659,10 +1227,16 @@ impl AppState {
                 bulb.enabled = enabled;
                 bulb.clone()
             };
+            guard.last_local_write.insert(id.to_owned(), Instant::now());
+            guard
+                .live_snapshots
+                .insert(id.to_owned(), PreviewSnapshot::from_config(&updated));
             if let Some(runner) = guard.runners.get(id) {
                 runner.set_enabled(enabled);
             }
+            guard.notify_liveness_command(id);
             guard.mark_dirty();
+            guard.publish_preview();
             updated
         };
         self.persist_latest().await?;
@@ -683,10 +1257,18 @@ impl AppState {
                 bulb.colour.constant.colour = normalised;
                 bulb.clone()
             };
+            guard.last_local_write.insert(id.to_owned(), Instant::now());
+            guard
+                .live_snapshots
+                .insert(id.to_owned(), PreviewSnapshot::from_config(&updated));
             if let Some(runner) = guard.runners.get(id) {
                 runner.set_constant_colour(normalised);
             }
+            if updated.enabled {
+                guard.notify_liveness_command(id);
+            }
             guard.mark_dirty();
+            guard.publish_preview();
             updated
         };
         self.persist_latest().await?;
@@ -711,10 +1293,18 @@ impl AppState {
                 bulb.brightness.constant = clamped;
                 bulb.clone()
             };
+            guard.last_local_write.insert(id.to_owned(), Instant::now());
+            guard
+                .live_snapshots
+                .insert(id.to_owned(), PreviewSnapshot::from_config(&updated));
             if let Some(runner) = guard.runners.get(id) {
                 runner.set_constant_brightness(clamped.value);
             }
+            if updated.enabled {
+                guard.notify_liveness_command(id);
+            }
             guard.mark_dirty();
+            guard.publish_preview();
             updated
         };
         self.persist_latest().await?;
@@ -763,47 +1353,33 @@ impl AppState {
         if settings.tick_rate_hz == 0 {
             settings.tick_rate_hz = DEFAULT_TICK_RATE_HZ;
         }
-        let (tick_rate_changed, bulbs) = {
+        let (tick_rate_changed, online_bulbs) = {
             let mut guard = self.inner.lock().await;
             let tick_rate_changed = guard.config.settings.tick_rate_hz != settings.tick_rate_hz;
-            if guard.config.settings != settings {
+            if tick_rate_changed || guard.config.settings != settings {
                 guard.config.settings = settings;
                 guard.mark_dirty();
             }
-            (tick_rate_changed, guard.config.bulbs.clone())
+            let online_bulbs: Vec<BulbConfig> = guard
+                .config
+                .bulbs
+                .iter()
+                .filter(|b| guard.runners.contains_key(&b.id))
+                .cloned()
+                .collect();
+            (tick_rate_changed, online_bulbs)
         };
 
         self.persist_latest().await?;
 
         if tick_rate_changed {
-            for bulb in bulbs {
+            for bulb in online_bulbs {
                 let Ok(ip) = bulb.ip.trim().parse::<IpAddr>() else {
                     continue;
                 };
                 let addr = SocketAddr::new(ip, DEFAULT_WIZ_PORT);
-                if let Ok(new_runner) =
-                    BulbRunner::connect(addr, bulb.clone(), settings.tick_rate_hz).await
-                {
-                    let old_runner = {
-                        let mut guard = self.inner.lock().await;
-                        match guard.config.bulbs.iter().find(|b| b.id == bulb.id).cloned() {
-                            Some(latest) => {
-                                if latest != bulb {
-                                    new_runner.apply_config(latest);
-                                }
-                                guard.runners.insert(bulb.id.clone(), new_runner)
-                            }
-                            None => {
-                                drop(guard);
-                                new_runner.shutdown().await;
-                                continue;
-                            }
-                        }
-                    };
-                    if let Some(old) = old_runner {
-                        old.shutdown().await;
-                    }
-                }
+                self.ensure_runner_connected(&bulb, addr, settings.tick_rate_hz, true)
+                    .await;
             }
         }
 
@@ -811,15 +1387,24 @@ impl AppState {
     }
 
     pub async fn shutdown_all(&self) {
-        let (startup_resolve, discovery, runners) = {
+        let (preview_sub, liveness, startup_resolve, discovery, runners) = {
             let mut guard = self.inner.lock().await;
             guard.shutting_down = true;
             guard.discovery_generation = guard.discovery_generation.saturating_add(1);
+            guard.preview_generation = guard.preview_generation.saturating_add(1);
+            let preview_sub = guard.preview_subscription.take();
+            let liveness = guard.liveness.take();
             let startup_resolve = guard.startup_resolve.take();
             let discovery = guard.discovery.take();
             let runners: Vec<BulbRunner> = guard.runners.drain().map(|(_, r)| r).collect();
-            (startup_resolve, discovery, runners)
+            (preview_sub, liveness, startup_resolve, discovery, runners)
         };
+        if let Some(handle) = preview_sub {
+            handle.stop().await;
+        }
+        if let Some(handle) = liveness {
+            handle.stop().await;
+        }
         if let Some(handle) = startup_resolve {
             handle.stop().await;
         }
@@ -957,5 +1542,101 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&tmp.file).unwrap(), original);
         state.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn preview_stream_throttles_bursts_to_20hz_and_delivers_final_value() {
+        let make_batch = |v: f32| PreviewBatch {
+            bulbs: vec![BulbPreview {
+                id: "b1".into(),
+                reachability: BulbReachability::Online,
+                enabled: true,
+                colour: Hsv::new(280.0, 1.0, 1.0),
+                brightness: v,
+                effective_v: v,
+                rgb: Hsv::new(280.0, 1.0, v).to_rgb(),
+                hex: Hsv::new(280.0, 1.0, v).to_rgb().to_hex(),
+                rssi: Some(-55),
+            }],
+        };
+
+        let (tx, rx) = watch::channel(make_batch(0.1));
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let emitted = Arc::new(std::sync::Mutex::new(Vec::<(Instant, f32)>::new()));
+        let emitted_clone = Arc::clone(&emitted);
+
+        let task = tokio::spawn(async move {
+            drive_preview_stream(rx, cancel_rx, PREVIEW_MIN_INTERVAL, move |batch| {
+                emitted_clone
+                    .lock()
+                    .unwrap()
+                    .push((Instant::now(), batch.bulbs[0].effective_v));
+                true
+            })
+            .await;
+        });
+
+        // Allow initial snapshot to flush, then fire a 60-update burst inside ~15 ms.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        for step in 1u16..=60 {
+            let _ = tx.send(make_batch(f32::from(step) / 100.0));
+        }
+
+        // Wait past one 50 ms throttle window for the coalesced final value.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        let _ = cancel_tx.send(());
+        task.await.unwrap();
+
+        let frames = emitted.lock().unwrap();
+        assert!(
+            frames.len() >= 2 && frames.len() <= 3,
+            "expected 2..=3 throttled frames for burst, got {}",
+            frames.len()
+        );
+        assert!((frames[0].1 - 0.1).abs() < 1e-6);
+        assert!((frames.last().unwrap().1 - 0.6).abs() < 1e-6);
+        for pair in frames.windows(2) {
+            let gap = pair[1].0.saturating_duration_since(pair[0].0);
+            assert!(
+                gap >= Duration::from_millis(45),
+                "emission interval {gap:?} violated 20 Hz cap"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_stream_exits_cleanly_when_receiver_drops() {
+        let (tx, rx) = watch::channel(PreviewBatch::default());
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let mut count = 0usize;
+
+        let task = tokio::spawn(async move {
+            drive_preview_stream(rx, cancel_rx, PREVIEW_MIN_INTERVAL, move |_| {
+                count += 1;
+                // Simulate a closed WebView Channel on the second emission.
+                count == 1
+            })
+            .await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = tx.send(PreviewBatch {
+            bulbs: vec![BulbPreview {
+                id: "b1".into(),
+                reachability: BulbReachability::Offline,
+                enabled: true,
+                colour: Hsv::new(0.0, 1.0, 1.0),
+                brightness: 1.0,
+                effective_v: 1.0,
+                rgb: Rgb::new(255, 0, 0),
+                hex: "#ff0000".into(),
+                rssi: None,
+            }],
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("preview task should exit promptly after closed channel")
+            .unwrap();
     }
 }

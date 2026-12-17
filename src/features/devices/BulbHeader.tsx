@@ -1,14 +1,15 @@
-import { useState, type FormEvent } from "react";
-import { Check, Pencil, Trash2, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { formatMac } from "@/lib/colour";
-import type { BulbConfig } from "@/lib/ipc";
+import type { BulbConfig, BulbPreview } from "@/lib/ipc";
+import { Check, Pencil, Trash2, X } from "lucide-react";
+import { useState, type FormEvent } from "react";
 
 interface BulbHeaderProps {
   bulb: BulbConfig;
+  preview?: BulbPreview;
   busy: boolean;
   onRename: (name: string) => Promise<void>;
   onTogglePower: (enabled: boolean) => Promise<void>;
@@ -17,6 +18,7 @@ interface BulbHeaderProps {
 
 export function BulbHeader({
   bulb,
+  preview,
   busy,
   onRename,
   onTogglePower,
@@ -25,6 +27,11 @@ export function BulbHeader({
   const [editing, setEditing] = useState(false);
   const [draftName, setDraftName] = useState(bulb.name);
   const [confirmForget, setConfirmForget] = useState(false);
+
+  const reachability = preview?.reachability ?? "checking";
+  const isOnline = reachability === "online";
+  const isOffline = reachability === "offline";
+  const powerDisabled = busy || !isOnline;
 
   async function handleSaveRename(event: FormEvent) {
     event.preventDefault();
@@ -102,6 +109,14 @@ export function BulbHeader({
         )}
 
         <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          {isOnline ? (
+            <Badge variant="success">Online</Badge>
+          ) : isOffline ? (
+            <Badge variant="destructive">Offline</Badge>
+          ) : (
+            <Badge variant="secondary">Checking…</Badge>
+          )}
+          <span aria-hidden="true">•</span>
           <span className="font-mono">{bulb.ip}</span>
           <span aria-hidden="true">•</span>
           <span className="font-mono">{formatMac(bulb.mac)}</span>
@@ -114,17 +129,31 @@ export function BulbHeader({
           {bulb.firmware && (
             <span className="text-muted-foreground/80">fw {bulb.firmware}</span>
           )}
+          {isOnline && preview?.rssi !== undefined && (
+            <span className="font-mono text-muted-foreground/75">
+              {preview.rssi} dBm
+            </span>
+          )}
         </div>
       </div>
 
       <div className="flex items-center gap-3">
-        <div className="flex items-center gap-2.5 rounded-xl border border-border bg-surface/70 px-3 py-1.5">
+        <div
+          className="flex items-center gap-2.5 rounded-xl border border-border bg-surface/70 px-3 py-1.5"
+          title={
+            isOffline
+              ? "Bulb is offline"
+              : !isOnline
+                ? "Checking bulb reachability…"
+                : undefined
+          }
+        >
           <span className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
             Power
           </span>
           <Switch
             checked={bulb.enabled}
-            disabled={busy}
+            disabled={powerDisabled}
             aria-label={`Toggle power for ${bulb.name}`}
             onCheckedChange={(checked) => void onTogglePower(checked)}
           />

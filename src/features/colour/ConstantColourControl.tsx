@@ -16,6 +16,7 @@ import { HsvColorPicker } from "react-colorful";
 interface ConstantColourControlProps {
   colour: Hsv;
   favouriteColours: string[];
+  disabled?: boolean;
   onChange: (colour: Hsv) => void;
   onAddFavourite: (hex: string) => void;
   onRemoveFavourite: (hex: string) => void;
@@ -24,6 +25,7 @@ interface ConstantColourControlProps {
 export function ConstantColourControl({
   colour,
   favouriteColours,
+  disabled = false,
   onChange,
   onAddFavourite,
   onRemoveFavourite,
@@ -36,9 +38,10 @@ export function ConstantColourControl({
   } | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const isOpen = open && !disabled;
 
   useEffect(() => {
-    if (!open) return;
+    if (!isOpen) return;
 
     function handleMouseDown(event: MouseEvent) {
       if (
@@ -61,7 +64,7 @@ export function ConstantColourControl({
       document.removeEventListener("mousedown", handleMouseDown);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [open]);
+  }, [isOpen]);
 
   const hex = hsvToHex(colour);
   const currentIsFavourite = favouriteColours.some(
@@ -105,12 +108,18 @@ export function ConstantColourControl({
     <div ref={containerRef} className="relative">
       <button
         type="button"
-        aria-expanded={open}
+        disabled={disabled}
+        aria-expanded={isOpen}
         aria-haspopup="dialog"
-        onClick={() => setOpen((prev) => !prev)}
+        onClick={() => {
+          if (!disabled) setOpen((prev) => !prev);
+        }}
         className={cn(
-          "flex w-full cursor-pointer items-center justify-between gap-4 rounded-xl border bg-surface px-3.5 py-3 text-left transition-all hover:border-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
-          open ? "border-primary/70 ring-1 ring-primary/40" : "border-border",
+          "flex w-full items-center justify-between gap-4 rounded-xl border bg-surface px-3.5 py-3 text-left transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
+          disabled
+            ? "cursor-not-allowed border-border opacity-55"
+            : "cursor-pointer hover:border-border-strong",
+          isOpen ? "border-primary/70 ring-1 ring-primary/40" : "border-border",
         )}
       >
         <div className="flex min-w-0 items-center gap-3.5">
@@ -118,7 +127,7 @@ export function ConstantColourControl({
             className="h-11 w-11 shrink-0 rounded-xl border border-white/15 transition-shadow"
             style={{
               backgroundColor: hex,
-              boxShadow: `0 0 24px -4px ${hex}aa`,
+              boxShadow: disabled ? "none" : `0 0 24px -4px ${hex}aa`,
             }}
           />
           <div className="min-w-0">
@@ -136,13 +145,13 @@ export function ConstantColourControl({
           <ChevronDown
             className={cn(
               "h-4 w-4 transition-transform",
-              open && "rotate-180",
+              isOpen && "rotate-180",
             )}
           />
         </div>
       </button>
 
-      {open && (
+      {isOpen && (
         <div
           role="dialog"
           aria-label="HSV colour picker"
