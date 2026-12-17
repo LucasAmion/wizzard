@@ -7,11 +7,11 @@ import type { BulbConfig, BulbPreview } from "@/lib/ipc";
 import {
   Check,
   Pencil,
+  Signal,
+  SignalHigh,
+  SignalLow,
+  SignalMedium,
   Trash2,
-  Wifi,
-  WifiHigh,
-  WifiLow,
-  WifiZero,
   X,
 } from "lucide-react";
 import { useState, type FormEvent } from "react";
@@ -19,12 +19,12 @@ import { useState, type FormEvent } from "react";
 function SignalIcon({ rssi }: { rssi: number }) {
   const tier =
     rssi >= -55
-      ? { Icon: Wifi, label: "Strong", className: "text-emerald-300" }
-      : rssi >= -67
-        ? { Icon: WifiHigh, label: "Good", className: "text-emerald-300/80" }
-        : rssi >= -78
-          ? { Icon: WifiLow, label: "Weak", className: "text-amber-300" }
-          : { Icon: WifiZero, label: "Poor", className: "text-red-300" };
+      ? { Icon: Signal, label: "Strong", className: "text-emerald-300" }
+      : rssi >= -65
+        ? { Icon: SignalHigh, label: "Good", className: "text-sky-300" }
+        : rssi >= -75
+          ? { Icon: SignalMedium, label: "Fair", className: "text-amber-300" }
+          : { Icon: SignalLow, label: "Weak", className: "text-red-300" };
   const title = `${tier.label} Wi-Fi signal (${rssi} dBm)`;
   const { Icon } = tier;
   return (
