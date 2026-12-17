@@ -9,13 +9,17 @@ import {
   connectBulb,
   forgetBulb,
   getAppState,
+  onBulbPowerSynced,
   onBulbsResolved,
   removeFavouriteColour,
   renameBulb,
   setBulbEnabled,
   setConstantBrightness,
   setConstantColour,
+  subscribePreviews,
+  unsubscribePreviews,
   type BulbConfig,
+  type BulbPreview,
   type ConnectBulbRequest,
   type Hsv,
 } from "@/lib/ipc";
@@ -28,6 +32,9 @@ interface CoalescedSlot<T> {
 
 export default function App() {
   const [bulbs, setBulbs] = useState<BulbConfig[]>([]);
+  const [previewsById, setPreviewsById] = useState<Record<string, BulbPreview>>(
+    {},
+  );
   const [favouriteColours, setFavouriteColours] = useState<string[]>([]);
   const [selectedBulbId, setSelectedBulbId] = useState<string | null>(null);
   const [discoveryOpen, setDiscoveryOpen] = useState(false);
@@ -43,6 +50,8 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     let unlistenResolved: (() => void) | null = null;
+    let unlistenPowerSynced: (() => void) | null = null;
+    let previewSubId: number | null = null;
 
     getAppState()
       .then((state) => {
@@ -59,6 +68,27 @@ export default function App() {
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
+      });
+
+    void subscribePreviews((batch) => {
+      if (cancelled) return;
+      const next: Record<string, BulbPreview> = {};
+      for (const item of batch.bulbs) {
+        next[item.id] = item;
+      }
+      setPreviewsById(next);
+    })
+      .then((subId) => {
+        if (cancelled) {
+          void unsubscribePreviews(subId);
+        } else {
+          previewSubId = subId;
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
       });
 
     void onBulbsResolved((resolved) => {
@@ -84,9 +114,28 @@ export default function App() {
       }
     });
 
+    void onBulbPowerSynced((synced) => {
+      if (cancelled) return;
+      setBulbs((prev) =>
+        prev.map((bulb) =>
+          bulb.id === synced.id ? { ...bulb, enabled: synced.enabled } : bulb,
+        ),
+      );
+    }).then((unlisten) => {
+      if (cancelled) {
+        unlisten();
+      } else {
+        unlistenPowerSynced = unlisten;
+      }
+    });
+
     return () => {
       cancelled = true;
       unlistenResolved?.();
+      unlistenPowerSynced?.();
+      if (previewSubId !== null) {
+        void unsubscribePreviews(previewSubId);
+      }
     };
   }, []);
 
@@ -252,6 +301,7 @@ export default function App() {
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
       <Sidebar
         bulbs={bulbs}
+        previewsById={previewsById}
         selectedBulbId={selectedBulb?.id ?? null}
         discoveryOpen={discoveryOpen}
         onSelectBulb={(id) => {
@@ -276,7 +326,7 @@ export default function App() {
             }}
           />
         ) : selectedBulb ? (
-          <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 p-6">
+          <div className="flex w-full flex-col gap-6 p-4.5">
             {error && (
               <div
                 role="alert"
@@ -286,10 +336,11 @@ export default function App() {
               </div>
             )}
 
-            <div className="rounded-2xl border border-border bg-card p-6 shadow-[0_24px_64px_-32px_rgba(0,0,0,0.9)]">
+            <div className="rounded-2xl border border-border bg-card p-4.5 pb-4 shadow-[0_24px_64px_-32px_rgba(0,0,0,0.9)]">
               <BulbHeader
                 key={selectedBulb.id}
                 bulb={selectedBulb}
+                preview={previewsById[selectedBulb.id]}
                 busy={busy}
                 onRename={(name) => handleRename(selectedBulb.id, name)}
                 onTogglePower={(enabled) =>
@@ -301,6 +352,7 @@ export default function App() {
               <BulbConfigPanel
                 key={`config-${selectedBulb.id}`}
                 bulb={selectedBulb}
+                preview={previewsById[selectedBulb.id]}
                 favouriteColours={favouriteColours}
                 onChangeColour={(colour) =>
                   handleChangeColour(selectedBulb.id, colour)

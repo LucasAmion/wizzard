@@ -1,14 +1,46 @@
-import { useState, type FormEvent } from "react";
-import { Check, Pencil, Trash2, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { formatMac } from "@/lib/colour";
-import type { BulbConfig } from "@/lib/ipc";
+import type { BulbConfig, BulbPreview } from "@/lib/ipc";
+import {
+  Check,
+  Pencil,
+  Signal,
+  SignalHigh,
+  SignalLow,
+  SignalMedium,
+  Trash2,
+  X,
+} from "lucide-react";
+import { useState, type FormEvent } from "react";
+
+function SignalIcon({ rssi }: { rssi: number }) {
+  const tier =
+    rssi >= -55
+      ? { Icon: Signal, label: "Strong", className: "text-emerald-300" }
+      : rssi >= -65
+        ? { Icon: SignalHigh, label: "Good", className: "text-sky-300" }
+        : rssi >= -75
+          ? { Icon: SignalMedium, label: "Fair", className: "text-amber-300" }
+          : { Icon: SignalLow, label: "Weak", className: "text-red-300" };
+  const title = `${tier.label} Wi-Fi signal (${rssi} dBm)`;
+  const { Icon } = tier;
+  return (
+    <span
+      className={`inline-flex items-center ${tier.className}`}
+      title={title}
+      aria-label={title}
+    >
+      <Icon className="h-3.5 w-3.5" />
+    </span>
+  );
+}
 
 interface BulbHeaderProps {
   bulb: BulbConfig;
+  preview?: BulbPreview;
   busy: boolean;
   onRename: (name: string) => Promise<void>;
   onTogglePower: (enabled: boolean) => Promise<void>;
@@ -17,6 +49,7 @@ interface BulbHeaderProps {
 
 export function BulbHeader({
   bulb,
+  preview,
   busy,
   onRename,
   onTogglePower,
@@ -25,6 +58,11 @@ export function BulbHeader({
   const [editing, setEditing] = useState(false);
   const [draftName, setDraftName] = useState(bulb.name);
   const [confirmForget, setConfirmForget] = useState(false);
+
+  const reachability = preview?.reachability ?? "checking";
+  const isOnline = reachability === "online";
+  const isOffline = reachability === "offline";
+  const powerDisabled = busy || !isOnline;
 
   async function handleSaveRename(event: FormEvent) {
     event.preventDefault();
@@ -39,7 +77,7 @@ export function BulbHeader({
   }
 
   return (
-    <header className="flex flex-wrap items-start justify-between gap-4 border-b border-border/80 pb-5">
+    <header className="flex flex-wrap items-start justify-between gap-4 border-b border-border/80 px-1 pb-4">
       <div className="min-w-0 flex-1">
         {editing ? (
           <form
@@ -81,7 +119,7 @@ export function BulbHeader({
             </Button>
           </form>
         ) : (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2.5">
             <h2 className="truncate text-2xl font-semibold tracking-tight text-foreground">
               {bulb.name}
             </h2>
@@ -98,6 +136,16 @@ export function BulbHeader({
             >
               <Pencil className="h-4 w-4" />
             </Button>
+            {isOnline ? (
+              <Badge variant="success">Online</Badge>
+            ) : isOffline ? (
+              <Badge variant="destructive">Offline</Badge>
+            ) : (
+              <Badge variant="secondary">Checking…</Badge>
+            )}
+            {isOnline && preview?.rssi !== undefined && (
+              <SignalIcon rssi={preview.rssi} />
+            )}
           </div>
         )}
 
@@ -118,13 +166,22 @@ export function BulbHeader({
       </div>
 
       <div className="flex items-center gap-3">
-        <div className="flex items-center gap-2.5 rounded-xl border border-border bg-surface/70 px-3 py-1.5">
+        <div
+          className="flex items-center gap-2.5 rounded-xl border border-border bg-surface/70 px-3 py-1.5"
+          title={
+            isOffline
+              ? "Bulb is offline"
+              : !isOnline
+                ? "Checking bulb reachability…"
+                : undefined
+          }
+        >
           <span className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
             Power
           </span>
           <Switch
             checked={bulb.enabled}
-            disabled={busy}
+            disabled={powerDisabled}
             aria-label={`Toggle power for ${bulb.name}`}
             onCheckedChange={(checked) => void onTogglePower(checked)}
           />

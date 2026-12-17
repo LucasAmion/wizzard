@@ -1,11 +1,12 @@
-import { Plus, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { hsvToHex } from "@/lib/colour";
-import type { BulbConfig } from "@/lib/ipc";
+import type { BulbConfig, BulbPreview } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { Plus, Sparkles } from "lucide-react";
 
 interface SidebarProps {
   bulbs: BulbConfig[];
+  previewsById: Record<string, BulbPreview>;
   selectedBulbId: string | null;
   discoveryOpen: boolean;
   onSelectBulb: (id: string) => void;
@@ -14,12 +15,19 @@ interface SidebarProps {
 
 export function Sidebar({
   bulbs,
+  previewsById,
   selectedBulbId,
   discoveryOpen,
   onSelectBulb,
   onOpenDiscovery,
 }: SidebarProps) {
-  const activeCount = bulbs.filter((b) => b.enabled).length;
+  const onlineCount = bulbs.filter(
+    (b) => previewsById[b.id]?.reachability === "online",
+  ).length;
+  const activeCount = bulbs.filter((b) => {
+    const preview = previewsById[b.id];
+    return preview?.reachability === "online" && preview.enabled;
+  }).length;
 
   return (
     <aside className="flex h-full w-64 shrink-0 flex-col border-r border-border bg-sidebar">
@@ -34,7 +42,7 @@ export function Sidebar({
           <p className="text-[11px] text-muted-foreground">
             {bulbs.length === 0
               ? "No bulbs saved"
-              : `${activeCount} of ${bulbs.length} active`}
+              : `${activeCount} active · ${onlineCount}/${bulbs.length} online`}
           </p>
         </div>
       </div>
@@ -48,12 +56,29 @@ export function Sidebar({
           <nav className="flex flex-col gap-1" aria-label="Saved bulbs">
             {bulbs.map((bulb) => {
               const isSelected = !discoveryOpen && bulb.id === selectedBulbId;
-              const dotHex = bulb.enabled
-                ? hsvToHex(
+              const preview = previewsById[bulb.id];
+              const reachability = preview?.reachability ?? "checking";
+              const isOnline = reachability === "online";
+              const isOffline = reachability === "offline";
+              const isChecking = reachability === "checking";
+              const enabled = preview?.enabled ?? bulb.enabled;
+              const effectiveV = preview?.effective_v ?? (enabled ? 1 : 0);
+              const isLit = isOnline && enabled && effectiveV > 0;
+              const dotHex = isLit
+                ? (preview?.hex ??
+                  hsvToHex(
                     bulb.colour.constant.colour,
                     bulb.brightness.constant.value,
-                  )
+                  ))
                 : "#474263";
+
+              const subtitle = isOffline
+                ? "Offline"
+                : isChecking
+                  ? "Checking…"
+                  : enabled
+                    ? bulb.ip
+                    : "Off";
 
               return (
                 <button
@@ -71,20 +96,40 @@ export function Sidebar({
                     <span className="absolute inset-y-2 left-0 w-0.5 rounded-r-full bg-primary" />
                   )}
                   <span
-                    className="h-2.5 w-2.5 shrink-0 rounded-full transition-shadow"
-                    style={{
-                      backgroundColor: dotHex,
-                      boxShadow: bulb.enabled
-                        ? `0 0 10px 1px ${dotHex}88`
-                        : "none",
-                    }}
+                    className={cn(
+                      "h-2.5 w-2.5 shrink-0 rounded-full transition-shadow",
+                      isOffline && "bg-transparent ring-2 ring-red-400/75",
+                      isChecking && "animate-pulse bg-muted-foreground/50",
+                    )}
+                    style={
+                      isOnline
+                        ? {
+                            backgroundColor: dotHex,
+                            boxShadow: isLit
+                              ? `0 0 10px 1px ${dotHex}88`
+                              : "none",
+                          }
+                        : undefined
+                    }
                   />
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm font-medium">
+                    <div
+                      className={cn(
+                        "truncate text-sm font-medium",
+                        isOffline && "text-muted-foreground",
+                      )}
+                    >
                       {bulb.name}
                     </div>
-                    <div className="truncate text-[11px] text-muted-foreground/80">
-                      {bulb.enabled ? bulb.ip : "Off"}
+                    <div
+                      className={cn(
+                        "truncate text-[11px]",
+                        isOffline
+                          ? "text-red-300/80"
+                          : "text-muted-foreground/80",
+                      )}
+                    >
+                      {subtitle}
                     </div>
                   </div>
                 </button>

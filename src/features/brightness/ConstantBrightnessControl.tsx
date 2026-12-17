@@ -1,14 +1,16 @@
-import { useState } from "react";
 import { Input } from "@/components/ui/input";
 import { clamp } from "@/lib/colour";
+import { useState } from "react";
 
 interface ConstantBrightnessControlProps {
   value: number;
+  disabled?: boolean;
   onChange: (value: number) => void;
 }
 
 export function ConstantBrightnessControl({
   value,
+  disabled = false,
   onChange,
 }: ConstantBrightnessControlProps) {
   const [draft, setDraft] = useState<string | null>(null);
@@ -46,6 +48,7 @@ export function ConstantBrightnessControl({
             min={0}
             max={1}
             step={0.01}
+            disabled={disabled}
             value={inputDisplay}
             onChange={(e) => handleNumericChange(e.target.value)}
             onBlur={() => setDraft(null)}
@@ -60,13 +63,14 @@ export function ConstantBrightnessControl({
         min={0}
         max={1}
         step={0.01}
+        disabled={disabled}
         value={clamped}
         aria-label="Constant brightness slider"
         onChange={(e) => {
           setDraft(null);
           onChange(clamp(Number(e.target.value), 0, 1));
         }}
-        className="wizzard-slider w-full"
+        className="wizzard-slider w-full disabled:cursor-not-allowed disabled:opacity-50"
         style={{
           background: `linear-gradient(to right, rgba(168, 85, 247, 0.85) 0%, rgba(192, 132, 252, 0.95) ${percent}%, #121024 ${percent}%, #121024 100%)`,
         }}

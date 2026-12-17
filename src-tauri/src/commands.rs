@@ -3,7 +3,7 @@ use tauri::{AppHandle, State};
 use wizzard_core::colour::Hsv;
 use wizzard_core::config::{AppConfig, BulbConfig, Settings};
 
-use crate::state::{AppState, ConnectBulbRequest, DiscoveryEvent};
+use crate::state::{AppState, ConnectBulbRequest, DiscoveryEvent, PreviewBatch};
 
 #[tauri::command]
 pub async fn get_app_state(state: State<'_, AppState>) -> Result<AppConfig, String> {
@@ -102,4 +102,21 @@ pub async fn update_settings(
     settings: Settings,
 ) -> Result<Settings, String> {
     state.update_settings(settings).await
+}
+
+#[tauri::command]
+pub async fn subscribe_previews(
+    state: State<'_, AppState>,
+    on_event: Channel<PreviewBatch>,
+) -> Result<u64, String> {
+    Ok(state.subscribe_previews(on_event).await)
+}
+
+#[tauri::command]
+pub async fn unsubscribe_previews(
+    state: State<'_, AppState>,
+    subscription_id: Option<u64>,
+) -> Result<(), String> {
+    state.unsubscribe_previews(subscription_id).await;
+    Ok(())
 }

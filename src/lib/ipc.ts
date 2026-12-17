@@ -88,6 +88,29 @@ export interface ConnectBulbRequest {
   firmware?: string;
 }
 
+export type BulbReachability = "checking" | "online" | "offline";
+
+export interface BulbPreview {
+  id: string;
+  reachability: BulbReachability;
+  enabled: boolean;
+  colour: Hsv;
+  brightness: number;
+  effective_v: number;
+  rgb: Rgb;
+  hex: string;
+  rssi?: number;
+}
+
+export interface PreviewBatch {
+  bulbs: BulbPreview[];
+}
+
+export interface BulbPowerSynced {
+  id: string;
+  enabled: boolean;
+}
+
 export interface ResolvedBulb {
   id: string;
   mac: string;
@@ -170,5 +193,27 @@ export function onBulbsResolved(
 ): Promise<UnlistenFn> {
   return listen<ResolvedBulb[]>("bulbs-resolved", (event) => {
     callback(event.payload);
+  });
+}
+
+export function onBulbPowerSynced(
+  callback: (synced: BulbPowerSynced) => void,
+): Promise<UnlistenFn> {
+  return listen<BulbPowerSynced>("bulb-power-synced", (event) => {
+    callback(event.payload);
+  });
+}
+
+export function subscribePreviews(
+  onBatch: (batch: PreviewBatch) => void,
+): Promise<number> {
+  const onEvent = new Channel<PreviewBatch>();
+  onEvent.onmessage = onBatch;
+  return invoke<number>("subscribe_previews", { onEvent });
+}
+
+export function unsubscribePreviews(subscriptionId?: number): Promise<void> {
+  return invoke<void>("unsubscribe_previews", {
+    subscriptionId: subscriptionId ?? null,
   });
 }

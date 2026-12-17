@@ -30,6 +30,8 @@ pub fn run() {
             commands::add_favourite_colour,
             commands::remove_favourite_colour,
             commands::update_settings,
+            commands::subscribe_previews,
+            commands::unsubscribe_previews,
         ])
         .build(tauri::generate_context!())
         .expect("error while building WiZzard");
