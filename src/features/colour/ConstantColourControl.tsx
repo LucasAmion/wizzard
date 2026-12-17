@@ -1,26 +1,32 @@
-import { useEffect, useRef, useState } from "react";
-import { ChevronDown, Pipette } from "lucide-react";
-import { HsvColorPicker } from "react-colorful";
 import { Input } from "@/components/ui/input";
 import {
-  clamp,
-  hexToHsv,
-  hsvToHex,
-  hsvToPicker,
-  normaliseHsv,
-  pickerToHsv,
+    clamp,
+    hexToHsv,
+    hsvToHex,
+    hsvToPicker,
+    normaliseHsv,
+    pickerToHsv,
 } from "@/lib/colour";
 import type { Hsv } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { ChevronDown, Pipette, Star, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { HsvColorPicker } from "react-colorful";
 
 interface ConstantColourControlProps {
   colour: Hsv;
+  favouriteColours: string[];
   onChange: (colour: Hsv) => void;
+  onAddFavourite: (hex: string) => void;
+  onRemoveFavourite: (hex: string) => void;
 }
 
 export function ConstantColourControl({
   colour,
+  favouriteColours,
   onChange,
+  onAddFavourite,
+  onRemoveFavourite,
 }: ConstantColourControlProps) {
   const [open, setOpen] = useState(false);
   const [hexDraft, setHexDraft] = useState<string | null>(null);
@@ -58,6 +64,9 @@ export function ConstantColourControl({
   }, [open]);
 
   const hex = hsvToHex(colour);
+  const currentIsFavourite = favouriteColours.some(
+    (fav) => fav.toLowerCase() === hex.toLowerCase(),
+  );
   const hueDeg = Math.round(normaliseHsv(colour).h);
   const satPct = Math.round(clamp(colour.s, 0, 1) * 100);
   const valPct = Math.round(clamp(colour.v, 0, 1) * 100);
@@ -219,6 +228,85 @@ export function ConstantColourControl({
               className="h-8 w-36 px-2.5 font-mono text-xs uppercase"
             />
           </label>
+
+          <div className="mt-3.5 border-t border-border/70 pt-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
+                Favourites
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  currentIsFavourite
+                    ? onRemoveFavourite(hex)
+                    : onAddFavourite(hex)
+                }
+                aria-label={
+                  currentIsFavourite
+                    ? `Remove ${hex} from favourites`
+                    : `Save ${hex} to favourites`
+                }
+                className={cn(
+                  "inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
+                  currentIsFavourite
+                    ? "border-primary/60 bg-primary/15 text-accent hover:bg-primary/25"
+                    : "border-border bg-surface text-muted-foreground hover:border-border-strong hover:text-foreground",
+                )}
+              >
+                <Star
+                  className={cn(
+                    "h-3 w-3",
+                    currentIsFavourite && "fill-current",
+                  )}
+                />
+                {currentIsFavourite ? "Saved" : "Save"}
+              </button>
+            </div>
+
+            {favouriteColours.length > 0 ? (
+              <div className="mt-2.5 flex flex-wrap gap-2">
+                {favouriteColours.map((fav) => {
+                  const isActive = fav.toLowerCase() === hex.toLowerCase();
+                  return (
+                    <div key={fav} className="group relative">
+                      <button
+                        type="button"
+                        title={fav.toUpperCase()}
+                        aria-label={`Apply favourite colour ${fav}`}
+                        onClick={() => {
+                          const parsed = hexToHsv(fav);
+                          if (parsed) {
+                            setHexDraft(null);
+                            setChannelDraft(null);
+                            onChange(parsed);
+                          }
+                        }}
+                        className={cn(
+                          "h-7 w-7 cursor-pointer rounded-lg border border-white/15 transition-transform hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/70",
+                          isActive &&
+                            "ring-2 ring-primary ring-offset-2 ring-offset-surface-elevated",
+                        )}
+                        style={{ backgroundColor: fav }}
+                      />
+                      <button
+                        type="button"
+                        aria-label={`Remove favourite colour ${fav}`}
+                        title={`Remove ${fav.toUpperCase()}`}
+                        onClick={() => onRemoveFavourite(fav)}
+                        className="absolute -top-1.5 -right-1.5 flex h-4 w-4 cursor-pointer items-center justify-center rounded-full border border-border-strong bg-background text-muted-foreground opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 hover:border-destructive/60 hover:text-red-300 focus-visible:opacity-100 focus-visible:outline-none"
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="mt-2 text-xs text-muted-foreground/80">
+                No saved colours yet.
+              </p>
+            )}
+          </div>
         </div>
       )}
     </div>

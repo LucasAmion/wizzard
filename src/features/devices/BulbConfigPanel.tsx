@@ -1,19 +1,25 @@
-import { Palette, SunMedium } from "lucide-react";
 import { ConstantBrightnessControl } from "@/features/brightness/ConstantBrightnessControl";
 import { ConstantColourControl } from "@/features/colour/ConstantColourControl";
 import type { BulbConfig, Hsv } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { Palette, SunMedium } from "lucide-react";
 
 interface BulbConfigPanelProps {
   bulb: BulbConfig;
+  favouriteColours: string[];
   onChangeColour: (colour: Hsv) => void;
   onChangeBrightness: (value: number) => void;
+  onAddFavourite: (hex: string) => void;
+  onRemoveFavourite: (hex: string) => void;
 }
 
 export function BulbConfigPanel({
   bulb,
+  favouriteColours,
   onChangeColour,
   onChangeBrightness,
+  onAddFavourite,
+  onRemoveFavourite,
 }: BulbConfigPanelProps) {
   return (
     <div
@@ -47,7 +53,10 @@ export function BulbConfigPanel({
 
           <ConstantColourControl
             colour={bulb.colour.constant.colour}
+            favouriteColours={favouriteColours}
             onChange={onChangeColour}
+            onAddFavourite={onAddFavourite}
+            onRemoveFavourite={onRemoveFavourite}
           />
         </div>
       </section>
