@@ -77,7 +77,7 @@ export function BulbHeader({
   }
 
   return (
-    <header className="flex flex-wrap items-start justify-between gap-4 border-b border-border/80 pb-5">
+    <header className="flex flex-wrap items-start justify-between gap-4 border-b border-border/80 px-1 pb-4">
       <div className="min-w-0 flex-1">
         {editing ? (
           <form

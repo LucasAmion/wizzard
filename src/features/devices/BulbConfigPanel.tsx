@@ -41,7 +41,7 @@ export function BulbConfigPanel({
 
       <div
         className={cn(
-          "mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2",
+          "mt-3.5 grid grid-cols-1 gap-3.5 lg:grid-cols-2",
           controlsDisabled
             ? "opacity-55"
             : !bulb.enabled && "opacity-75",

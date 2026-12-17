@@ -5,23 +5,23 @@ import { Sidebar } from "@/features/devices/Sidebar";
 import { DiscoveryPanel } from "@/features/discovery/DiscoveryPanel";
 import { clamp, normaliseHsv } from "@/lib/colour";
 import {
-    addFavouriteColour,
-    connectBulb,
-    forgetBulb,
-    getAppState,
-    onBulbPowerSynced,
-    onBulbsResolved,
-    removeFavouriteColour,
-    renameBulb,
-    setBulbEnabled,
-    setConstantBrightness,
-    setConstantColour,
-    subscribePreviews,
-    unsubscribePreviews,
-    type BulbConfig,
-    type BulbPreview,
-    type ConnectBulbRequest,
-    type Hsv,
+  addFavouriteColour,
+  connectBulb,
+  forgetBulb,
+  getAppState,
+  onBulbPowerSynced,
+  onBulbsResolved,
+  removeFavouriteColour,
+  renameBulb,
+  setBulbEnabled,
+  setConstantBrightness,
+  setConstantColour,
+  subscribePreviews,
+  unsubscribePreviews,
+  type BulbConfig,
+  type BulbPreview,
+  type ConnectBulbRequest,
+  type Hsv,
 } from "@/lib/ipc";
 import { useEffect, useRef, useState } from "react";
 
@@ -326,7 +326,7 @@ export default function App() {
             }}
           />
         ) : selectedBulb ? (
-          <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 p-6">
+          <div className="flex w-full flex-col gap-6 p-4.5">
             {error && (
               <div
                 role="alert"
@@ -336,7 +336,7 @@ export default function App() {
               </div>
             )}
 
-            <div className="rounded-2xl border border-border bg-card p-6 shadow-[0_24px_64px_-32px_rgba(0,0,0,0.9)]">
+            <div className="rounded-2xl border border-border bg-card p-4.5 pb-4 shadow-[0_24px_64px_-32px_rgba(0,0,0,0.9)]">
               <BulbHeader
                 key={selectedBulb.id}
                 bulb={selectedBulb}

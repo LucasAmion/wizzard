@@ -178,8 +178,8 @@ export function DiscoveryPanel({
   }
 
   return (
-    <div className="mx-auto flex h-full w-full max-w-4xl flex-col p-6">
-      <div className="flex flex-wrap items-start justify-between gap-4 border-b border-border/80 pb-5">
+    <div className="flex h-full w-full flex-col p-6">
+      <div className="flex flex-col gap-3.5 border-b border-border/80 pb-5">
         <div>
           <div className="flex items-center gap-2.5">
             <h2 className="text-2xl font-semibold tracking-tight text-foreground">
