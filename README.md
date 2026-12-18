@@ -13,7 +13,7 @@ for controlling Philips WiZ smart bulbs over the local network in real time.
 
 ## Development
 
-Prerequisites: Rust (1.90+ for the desktop app; 1.85+ for `wizzard-core`),
+Prerequisites: Rust 1.90+,
 Node.js 22+, and the [Tauri v2 system prerequisites](https://v2.tauri.app/start/prerequisites/).
 
 ```sh
@@ -27,7 +27,7 @@ npm run tauri dev
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test -p wizzard-core --all-features
-cargo check -p wizzard-core --target wasm32-unknown-unknown --no-default-features --features colour
+cargo check -p wizzard-core --target wasm32-unknown-unknown --no-default-features --features colour,engine
 npx tsc --noEmit
 npm run lint
 npm run build

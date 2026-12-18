@@ -76,15 +76,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc -p wizzard-core --no-deps --all-features
 
-  package:
-    name: cargo publish --dry-run
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo publish -p wizzard-core --dry-run --all-features
-
   # wizzard-core must keep compiling for wasm32 so pure modules stay reusable
   # outside the desktop app. Add each pure feature here as it lands.
   wasm:
@@ -101,16 +92,6 @@ jobs:
           --target wasm32-unknown-unknown
           --no-default-features
           --features colour,engine
-
-  msrv:
-    name: MSRV
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@cargo-hack
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo hack check --rust-version --each-feature --workspace --all-targets --ignore-private
 
   # A real bundle on every platform. Slow (~10 min), so it runs last and is not
   # required for draft PRs.

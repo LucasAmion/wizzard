@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Mark `wizzard-core` as `publish = false` (internal `wasm32`-clean workspace
+  crate; the desktop app ships as native installers via GitHub Releases rather
+  than publishing to crates.io), drop `docs.rs` metadata and the redundant
+  version on `src-tauri`'s workspace path dependency, and remove the crates.io
+  packaging dry-run and separate MSRV CI jobs.
+
 ### Added
 
 - Two-column bulb configuration panel with constant HSV colour controls

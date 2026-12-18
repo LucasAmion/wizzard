@@ -8,13 +8,8 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-documentation = "https://docs.rs/wizzard-core"
 readme = "README.md"
-keywords = ["wiz", "philips", "smart-home", "lighting", "led"]
-categories = ["hardware-support", "multimedia"]
-
-[package.metadata.docs.rs]
-all-features = true
+publish = false
 
 [features]
 default = ["colour", "engine", "net"]

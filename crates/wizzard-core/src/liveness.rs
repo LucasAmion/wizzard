@@ -409,10 +409,10 @@ impl MonitorRuntime {
     }
 
     async fn handle_watch(&mut self, bulb: WatchedBulb) {
-        if let Some(old) = self.entries.remove(&bulb.id) {
-            if let Some(worker) = old.push_task {
-                worker.stop().await;
-            }
+        if let Some(old) = self.entries.remove(&bulb.id)
+            && let Some(worker) = old.push_task
+        {
+            worker.stop().await;
         }
 
         let mac = normalise_mac(&bulb.mac).unwrap_or_else(|| bulb.mac.to_ascii_lowercase());
@@ -449,10 +449,10 @@ impl MonitorRuntime {
     }
 
     async fn handle_unwatch(&mut self, id: &str) {
-        if let Some(entry) = self.entries.remove(id) {
-            if let Some(worker) = entry.push_task {
-                worker.stop().await;
-            }
+        if let Some(entry) = self.entries.remove(id)
+            && let Some(worker) = entry.push_task
+        {
+            worker.stop().await;
         }
     }
 
