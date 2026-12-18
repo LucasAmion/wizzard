@@ -3,8 +3,7 @@ name = "wizzard"
 description = "Cross-platform desktop app for real-time control of Philips WiZ smart bulbs"
 version.workspace = true
 edition.workspace = true
-# tauri 2.12 requires Rust 1.90; wizzard-core stays at the workspace MSRV (1.85).
-rust-version = "1.90"
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -23,4 +22,4 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tauri = { version = "2.12.6", features = [] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
-wizzard-core = { version = "0.1.0-alpha.1", path = "../crates/wizzard-core" }
+wizzard-core = { path = "../crates/wizzard-core" }

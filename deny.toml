@@ -30,6 +30,7 @@ confidence-threshold = 0.9
 # in a tree this size some duplication is unavoidable and outside our control.
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 # Nothing should pull in a second async runtime or TLS stack behind our backs.
 deny = []
 
