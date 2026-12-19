@@ -558,7 +558,9 @@ impl MonitorRuntime {
 
     async fn handle_probe_outcome(&mut self, outcome: ProbeOutcome) {
         let now = Instant::now();
+        let push_active = self.push_active();
         let mut need_push_refresh = false;
+        let mut resubscribe: Option<(String, u64, String, SocketAddr, Option<PushWorker>)> = None;
 
         {
             let Some(entry) = self.entries.get_mut(&outcome.id) else {
@@ -574,9 +576,23 @@ impl MonitorRuntime {
                 Ok(pilot) => {
                     entry.last_seen = now;
                     entry.interactive_deadline = None;
+                    let push_missing_or_stopped = entry
+                        .push_task
+                        .as_ref()
+                        .is_none_or(|worker| worker.task.is_finished());
+                    if push_active && push_missing_or_stopped {
+                        let dead_worker = entry.push_task.take();
+                        resubscribe = Some((
+                            outcome.id.clone(),
+                            entry.generation,
+                            entry.mac.clone(),
+                            entry.addr,
+                            dead_worker,
+                        ));
+                    }
                     if entry.reachability != BulbReachability::Online {
                         entry.reachability = BulbReachability::Online;
-                        need_push_refresh = true;
+                        need_push_refresh = resubscribe.is_none();
                         let _ = self.event_tx.send(LivenessEvent::ReachabilityChanged {
                             id: outcome.id,
                             reachability: BulbReachability::Online,
@@ -606,7 +622,19 @@ impl MonitorRuntime {
             }
         }
 
-        if need_push_refresh {
+        if let Some((id, generation, mac, addr, dead_worker)) = resubscribe {
+            if let Some(worker) = dead_worker {
+                worker.stop().await;
+            }
+            let new_worker = self.subscribe_push(&id, generation, &mac, addr).await;
+            if let Some(entry) = self.entries.get_mut(&id)
+                && entry.generation == generation
+            {
+                entry.push_task = new_worker;
+            } else if let Some(worker) = new_worker {
+                worker.stop().await;
+            }
+        } else if need_push_refresh {
             self.refresh_all_push().await;
         }
     }
@@ -1051,5 +1079,116 @@ mod tests {
         ));
 
         monitor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn online_probe_resubscribes_missing_push_worker() {
+        let bulb = MockBulb::builder().mac("9877d5230f0a").start().await;
+        let reserved = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let push_addr = reserved.local_addr().unwrap();
+        drop(reserved);
+        bulb.set_push_port(push_addr.port());
+
+        let (probe_tx, _probe_rx) = mpsc::unbounded_channel();
+        let (push_tx, mut push_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+
+        let mut runtime = MonitorRuntime {
+            config: LivenessConfig {
+                push_bind_addr: Some(push_addr),
+                ..fast_push_config()
+            },
+            push_manager: None,
+            push_unavailable: false,
+            entries: HashMap::new(),
+            next_generation: 1,
+            probe_tx,
+            push_tx,
+            event_tx,
+        };
+
+        let now = Instant::now();
+        runtime.entries.insert(
+            "lamp1".into(),
+            BulbEntry {
+                id: "lamp1".into(),
+                mac: bulb.mac().into(),
+                addr: bulb.addr(),
+                generation: 1,
+                reachability: BulbReachability::Offline,
+                last_seen: now,
+                last_probe_finished: Some(now),
+                probe_in_flight: true,
+                interactive_deadline: None,
+                last_first_beat: None,
+                push_task: None,
+            },
+        );
+
+        let pilot: Pilot = serde_json::from_value(json!({
+            "mac": bulb.mac(),
+            "state": true,
+            "dimming": 75,
+            "rssi": -55
+        }))
+        .unwrap();
+
+        runtime
+            .handle_probe_outcome(ProbeOutcome {
+                id: "lamp1".into(),
+                generation: 1,
+                started_at: now,
+                result: Ok(pilot),
+            })
+            .await;
+
+        let ev = next_event(&mut event_rx).await;
+        assert!(matches!(
+            ev,
+            LivenessEvent::ReachabilityChanged {
+                ref id,
+                reachability: BulbReachability::Online,
+                ..
+            } if id == "lamp1"
+        ));
+        assert!(
+            runtime.entries["lamp1"]
+                .push_task
+                .as_ref()
+                .is_some_and(|w| !w.task.is_finished()),
+            "successful probe must re-subscribe missing push worker"
+        );
+
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sync_pilot = json!({
+            "method": "syncPilot",
+            "env": "pro",
+            "params": {
+                "mac": bulb.mac(),
+                "state": false,
+                "dimming": 40,
+                "src": "hb"
+            }
+        })
+        .to_string();
+        sender
+            .send_to(
+                sync_pilot.as_bytes(),
+                runtime.push_manager.as_ref().unwrap().local_addr(),
+            )
+            .await
+            .unwrap();
+
+        let pushed = timeout(Duration::from_secs(2), push_rx.recv())
+            .await
+            .expect("timed out waiting for push after resubscribe")
+            .expect("push channel closed");
+        assert_eq!(pushed.id, "lamp1");
+        assert!(matches!(
+            pushed.event,
+            PushEvent::SyncPilot { ref pilot, .. } if pilot.state == Some(false)
+        ));
+
+        runtime.shutdown().await;
     }
 }
