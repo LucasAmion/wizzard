@@ -12,7 +12,6 @@ rust-version = "1.90"
 authors = ["Lucas Amion"]
 license = "MIT"
 repository = "https://github.com/LucasAmion/wizzard"
-homepage = "https://github.com/LucasAmion/wizzard"
 
 [workspace.dependencies]
 dirs = "7.0.0"
