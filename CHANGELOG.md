@@ -13,8 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `@tauri-apps/api 2.13.0`, `@tauri-apps/cli 2.13.1`), pulling in GTK 0.19
   (fixing the `glib::VariantStrIter` soundness advisory) and the new `pacman`
   bundle target for Arch Linux under `targets: "all"`, raise workspace
-  `rust-version` to `1.92` to match, and set `bundle.licenseFile` to
-  `../LICENSE` for installers and `/usr/share/licenses/<pkgname>/`.
+  `rust-version` to `1.92` to match, and configure bundle metadata
+  (`licenseFile`, `homepage`, `category`, and `linux.pacman.pkgname = "wizzard-bin"`).
 - Mark `wizzard-core` as `publish = false` (internal `wasm32`-clean workspace
   crate; the desktop app ships as native installers via GitHub Releases rather
   than publishing to crates.io), drop `docs.rs` metadata and the redundant

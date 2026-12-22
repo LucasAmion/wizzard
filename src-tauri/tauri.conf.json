@@ -26,6 +26,8 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "homepage": "https://github.com/LucasAmion/wizzard",
+    "category": "Utility",
     "licenseFile": "../LICENSE",
     "icon": [
       "icons/32x32.png",
@@ -34,6 +36,11 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "linux": {
+      "pacman": {
+        "pkgname": "wizzard-bin"
+      }
+    },
     "macOS": {
       "signingIdentity": "-"
     }
