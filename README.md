@@ -13,7 +13,7 @@ for controlling Philips WiZ smart bulbs over the local network in real time.
 
 ## Development
 
-Prerequisites: Rust 1.90+,
+Prerequisites: Rust 1.92+,
 Node.js 22+, and the [Tauri v2 system prerequisites](https://v2.tauri.app/start/prerequisites/).
 
 ```sh
